@@ -248,6 +248,12 @@ const shopSchema = new mongoose.Schema({
   canAddMasterProducts: { type: Boolean, default: false },
   canUseBarcodeScanner: { type: Boolean, default: false },
   canUseCounterPos: { type: Boolean, default: false },
+  deliveryEnabledByAdmin: { type: Boolean, default: false },
+  deliveryActive: { type: Boolean, default: false },
+  deliveryMinOrder: { type: Number, default: 0 },
+  deliveryFee: { type: Number, default: 0 },
+  deliveryMaxDistanceKm: { type: Number, default: 3 },
+  deliveryEstimatedMins: { type: Number, default: 30 },
   inventoryMode: { type: String, enum: ['manual', 'stock_count'], default: 'manual' },
   inventory: [{
     product: { type: mongoose.Schema.Types.ObjectId, ref: 'MasterProduct' },
@@ -356,6 +362,9 @@ const addressSchema = new mongoose.Schema({
   line2: { type: String, default: '' },
   landmark: { type: String, default: '' },
   pincode: { type: String, default: '' },
+  latitude: { type: Number, default: null },
+  longitude: { type: Number, default: null },
+  accuracy: { type: Number, default: null },
   isDefault: { type: Boolean, default: false },
 }, { _id: true });
 
@@ -446,6 +455,18 @@ const orderSchema = new mongoose.Schema({
   pickupTime: { type: Date, default: null },
   isUrgent: { type: Boolean, default: false },
   customerArrivedAt: { type: Date, default: null },
+  fulfillmentType: { type: String, enum: ['PICKUP', 'DELIVERY'], default: 'PICKUP' },
+  deliveryAddress: {
+    label: { type: String, default: 'Home' },
+    line1: { type: String, default: '' },
+    line2: { type: String, default: '' },
+    landmark: { type: String, default: '' },
+    pincode: { type: String, default: '' },
+    latitude: { type: Number, default: null },
+    longitude: { type: Number, default: null },
+  },
+  deliveryFee: { type: Number, default: 0 },
+  deliveryOtp: { type: String, default: '' },
   khataRequest: {
     status: { type: String, enum: ['none', 'pending', 'accepted', 'declined', 'cancelled'], default: 'none' },
     amount: { type: Number, default: 0 },
@@ -953,9 +974,14 @@ const orderNotificationFor = (status, shortId) => {
   if (s.includes('cancel') || s.includes('reject')) {
     return { type: 'order_cancelled', title: 'Order Cancelled ❌', message: `Your order ${id} was cancelled. Any payment/coins will be refunded shortly.`.trim() };
   }
-  // Final pickup stage. Match new "Picked Up ✅" and legacy "Delivered ✅" so
-  // in-flight orders from before the rename still resolve to the same event.
-  if (s.includes('pick') || s.includes('deliver')) {
+  if (s.includes('out for delivery')) {
+    return { type: 'order_out_for_delivery', title: 'Out for Delivery 🛵', message: `Your order ${id} is on the way! Please keep your 4-digit OTP ready for handover.`.trim() };
+  }
+  if (s.includes('deliver')) {
+    return { type: 'order_delivered', title: 'Order Delivered ✅', message: `Your order ${id} has been delivered successfully. Tap to rate your experience!`.trim() };
+  }
+  // Final pickup stage. Match new "Picked Up ✅"
+  if (s.includes('pick')) {
     return { type: 'order_delivered', title: 'Order Picked Up ✅', message: `Your order ${id} was picked up from the shop. Tap to rate your experience!`.trim() };
   }
   if (s.includes('ready') || s.includes('collect') || s.includes('pack')) {
@@ -2279,6 +2305,7 @@ const computeTrustedTotal = async (shopId, items, coinsUsed) => {
 const ORDER_CREATE_WRITABLE = [
   'shopId', 'items', 'imageUrl', 'paymentMethod',
   'pickupTime', 'isUrgent',
+  'fulfillmentType', 'deliveryAddress', 'deliveryFee',
 ];
 
 // 🔐 Bearer-token gated. The old route was unauth'd, so anyone could POST an
@@ -2353,11 +2380,28 @@ app.post("/orders", requireUser, async (req, res) => {
     //   POP → 'Unpaid' (flips to Paid when shop marks Picked Up ✅)
     const initialPaymentStatus = method === 'UPI' ? 'PendingVerification' : 'Unpaid';
     const initialStatus = "Pending"; // server-controlled — never trust client
+
+    const isDelivery = body.fulfillmentType === 'DELIVERY';
+    let safeDeliveryFee = 0;
+    let deliveryOtp = '';
+    if (isDelivery) {
+      if (!shop.deliveryEnabledByAdmin || !shop.deliveryActive) {
+        return res.status(400).json({ error: "Home delivery is currently not available for this shop." });
+      }
+      safeDeliveryFee = Number(shop.deliveryFee) || 0;
+      deliveryOtp = String(Math.floor(1000 + Math.random() * 9000));
+    }
+    const finalOrderAmount = Math.max(0, Number((finalAmount + safeDeliveryFee).toFixed(2)));
+
     const o = new Order({
       ...body,
       userId,
       items: trustedItems,
-      totalAmount: finalAmount,
+      totalAmount: finalOrderAmount,
+      deliveryFee: safeDeliveryFee,
+      fulfillmentType: isDelivery ? 'DELIVERY' : 'PICKUP',
+      deliveryAddress: isDelivery ? (body.deliveryAddress || {}) : undefined,
+      deliveryOtp,
       coinsUsed: actualCoinsUsed,
       status: initialStatus,
       paymentStatus: initialPaymentStatus,
@@ -2556,11 +2600,12 @@ app.get("/orders/user/:userId", requireUser, async (req, res) => {
 // "Ready to Collect 🛍️" label is verbatim from OrdersTab.jsx).
 const ORDER_STATUS_GRAPH = {
   'Pending': ['Accepted 👨‍🍳'],
-  'Accepted 👨‍🍳': ['Packing 📦', 'Ready to Collect 🛍️', 'Picked Up ✅'],
-  'Packing 📦': ['Ready to Collect 🛍️', 'Picked Up ✅'],
-  'Ready to Collect 🛍️': ['Picked Up ✅'],
+  'Accepted 👨‍🍳': ['Packing 📦', 'Ready to Collect 🛍️', 'Out for Delivery 🛵', 'Picked Up ✅', 'Delivered ✅'],
+  'Packing 📦': ['Ready to Collect 🛍️', 'Out for Delivery 🛵', 'Picked Up ✅', 'Delivered ✅'],
+  'Ready to Collect 🛍️': ['Out for Delivery 🛵', 'Picked Up ✅', 'Delivered ✅'],
+  'Out for Delivery 🛵': ['Delivered ✅'],
   'Picked Up ✅': [],
-  'Delivered ✅': [], // legacy terminal state
+  'Delivered ✅': [], // terminal state
 };
 const isValidOrderTransition = (from, to) => {
   if (!to || typeof to !== 'string') return false;
@@ -2639,6 +2684,69 @@ app.patch("/orders/:id", requireShop, async (req, res) => {
     res.json(order);
   } catch (err) {
     console.error("Backend Status Update Error:", err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 🔐 Verify 4-Digit Delivery OTP for Handover
+app.post("/orders/:id/verify-delivery-otp", requireShop, async (req, res) => {
+  try {
+    const order = await Order.findById(req.params.id);
+    if (!order) return res.status(404).json({ error: "Order not found" });
+    if (order.shopId.toString() !== req.shop._id.toString()) {
+      return res.status(403).json({ error: "Not your order" });
+    }
+    const enteredOtp = String(req.body?.otp || '').trim();
+    if (!enteredOtp) {
+      return res.status(400).json({ error: "Please enter the 4-digit Delivery OTP." });
+    }
+    if (String(order.deliveryOtp || '').trim() !== enteredOtp) {
+      return res.status(400).json({ error: "Incorrect Delivery OTP! Please ask the customer for the correct 4-digit code." });
+    }
+
+    const nextStatus = "Delivered ✅";
+    if (!order.coinsAwarded) {
+      const safeAmount = Number(order.totalAmount) || 0;
+      const earnedCoins = Math.floor(safeAmount / 10);
+      const claim = await Order.updateOne(
+        { _id: order._id, coinsAwarded: { $ne: true } },
+        { $set: { coinsAwarded: true } }
+      );
+      if (claim.modifiedCount === 1 && earnedCoins > 0 && order.userId && mongoose.Types.ObjectId.isValid(order.userId)) {
+        await User.findByIdAndUpdate(order.userId, { $inc: { coins: earnedCoins } });
+      }
+    }
+
+    // In cash on delivery / POP, handover marks the order Paid
+    if (order.paymentMethod === 'POP' && order.paymentStatus !== 'Paid') {
+      order.paymentStatus = 'Paid';
+    }
+
+    order.statusHistory = [...(order.statusHistory || []), { status: nextStatus, at: new Date() }];
+    order.status = nextStatus;
+    await order.save();
+
+    if (order.userId && mongoose.Types.ObjectId.isValid(order.userId)) {
+      try {
+        const shortId = order._id.toString().slice(-5).toUpperCase();
+        const { type, title, message } = orderNotificationFor(nextStatus, shortId);
+        await Notification.create({
+          userId: order.userId,
+          orderId: order._id,
+          type,
+          title,
+          message,
+        });
+        await sendPushNotification(order.userId, title, message);
+      } catch (notifErr) {
+        console.log("Notification skipped:", notifErr.message);
+      }
+    }
+
+    notifyUserSSE(String(order.userId), 'refresh_orders');
+    res.json({ success: true, order });
+  } catch (err) {
+    console.error("Backend Verify Delivery OTP Error:", err);
     res.status(500).json({ error: err.message });
   }
 });
@@ -4275,11 +4383,20 @@ app.get("/shared-baskets/:id", async (req, res) => {
 // At most one is isDefault:true; the helper below clears the previous default
 // on each set-default so the constraint can't drift. All routes are bearer-
 // token gated and confined to the requesting user's own document.
-const ADDRESS_WRITABLE = ['label', 'line1', 'line2', 'landmark', 'pincode'];
+const ADDRESS_WRITABLE = ['label', 'line1', 'line2', 'landmark', 'pincode', 'latitude', 'longitude', 'accuracy'];
 const sanitizeAddressBody = (src = {}) => {
   const out = {};
-  for (const k of ADDRESS_WRITABLE) {
+  for (const k of ['label', 'line1', 'line2', 'landmark', 'pincode']) {
     if (src[k] !== undefined) out[k] = String(src[k] || '').slice(0, 200);
+  }
+  if (src.latitude !== undefined && src.latitude !== null && !isNaN(Number(src.latitude))) {
+    out.latitude = Number(src.latitude);
+  }
+  if (src.longitude !== undefined && src.longitude !== null && !isNaN(Number(src.longitude))) {
+    out.longitude = Number(src.longitude);
+  }
+  if (src.accuracy !== undefined && src.accuracy !== null && !isNaN(Number(src.accuracy))) {
+    out.accuracy = Number(src.accuracy);
   }
   return out;
 };
@@ -4467,7 +4584,7 @@ app.get("/shops/all/:pincode", async (req, res) => {
     const pin = String(req.params.pincode || '').trim();
     const shops = await Shop.find(
       { $or: [{ pincode: pin }, { serviceablePincodes: pin }] },
-      'name shopImage operatingHours fullAddress pincode serviceablePincodes isOpen acceptsPreOrders isAcceptingOrders rating totalReviews totalOrdersFulfilled location'
+      'name shopImage operatingHours fullAddress pincode serviceablePincodes isOpen acceptsPreOrders isAcceptingOrders rating totalReviews totalOrdersFulfilled location deliveryEnabledByAdmin deliveryActive deliveryMinOrder deliveryFee deliveryMaxDistanceKm deliveryEstimatedMins'
     ).lean();
 
     // Optional ?lat=&lng= from the customer. When present we attach a
@@ -4611,7 +4728,7 @@ app.get("/shops/:id/checkout-info", async (req, res) => {
       return res.status(400).json({ error: "Invalid shop id" });
     }
     const shop = await Shop.findById(req.params.id)
-      .select('name isOpen acceptsPreOrders isAcceptingOrders shopImage operatingHours fullAddress pincode upiId gst fssai inventory.product inventory.inStock inventory.sellingPrice')
+      .select('name isOpen acceptsPreOrders isAcceptingOrders shopImage operatingHours fullAddress pincode upiId gst fssai deliveryEnabledByAdmin deliveryActive deliveryMinOrder deliveryFee deliveryMaxDistanceKm deliveryEstimatedMins inventory.product inventory.inStock inventory.sellingPrice')
       .lean();
     if (!shop) return res.status(404).json({ error: "Shop not found" });
     res.json(shop);
@@ -7209,6 +7326,8 @@ const SHOP_ADMIN_WRITABLE = [
   'password', 'pincode', 'serviceablePincodes', 'isOpen', 'isAcceptingOrders',
   'fssai', 'gst', 'panNumber', 'upiId', 'inventoryMode', 'canAddMasterProducts',
   'canUseBarcodeScanner', 'canUseCounterPos',
+  'deliveryEnabledByAdmin', 'deliveryActive', 'deliveryMinOrder', 'deliveryFee',
+  'deliveryMaxDistanceKm', 'deliveryEstimatedMins',
 ];
 app.patch("/shops/:id/admin-edit", requireAdmin, async (req, res) => {
   try {
@@ -7260,6 +7379,8 @@ const SHOP_SELF_WRITABLE = [
   'name', 'ownerName', 'fullAddress', 'operatingHours', 'shopImage',
   'isOpen', 'acceptsPreOrders', 'isAcceptingOrders', 'fssai', 'gst', 'panNumber', 'upiId',
   'inventoryMode',
+  'deliveryActive', 'deliveryMinOrder', 'deliveryFee',
+  'deliveryMaxDistanceKm', 'deliveryEstimatedMins',
 ];
 app.patch("/shops/:id", requireShop, async (req, res) => {
   try {
@@ -7267,6 +7388,9 @@ app.patch("/shops/:id", requireShop, async (req, res) => {
       return res.status(403).json({ error: "Cannot modify another shop's profile" });
     }
     const updateData = pickFields(req.body || {}, SHOP_SELF_WRITABLE);
+    if (updateData.deliveryActive === true && !req.shop.deliveryEnabledByAdmin) {
+      return res.status(403).json({ error: "Home delivery permission is not yet enabled by Admin. Please contact Admin at 8546075545." });
+    }
     await Shop.findByIdAndUpdate(req.params.id, updateData);
     // ⚡ FIX #4 — Return slim shop (no inventory populate) so toggling open/close
     // or saving a profile field is instant instead of re-joining 500+ products.
