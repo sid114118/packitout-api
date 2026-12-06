@@ -1739,7 +1739,27 @@ app.get("/parchis/:shopId", requireShop, async (req, res) => {
     if (req.shop._id.toString() !== req.params.shopId) {
       return res.status(403).json({ error: "Not your shop" });
     }
-    res.json(await Parchi.find({ shopId: req.params.shopId, status: 'pending' }).sort({ createdAt: -1 }).limit(50).lean());
+    const parchis = await Parchi.find({ shopId: req.params.shopId, status: 'pending' })
+      .sort({ createdAt: -1 })
+      .limit(50)
+      .lean();
+    const userIds = [...new Set(
+      parchis.map(p => p.userId).filter(id => id && mongoose.isValidObjectId(id))
+    )];
+    if (userIds.length > 0) {
+      const users = await User.find({ _id: { $in: userIds } })
+        .select('name phone addresses.phone')
+        .lean();
+      const userMap = new Map(users.map(u => [u._id.toString(), u]));
+      for (const p of parchis) {
+        const u = p.userId ? userMap.get(String(p.userId)) : null;
+        if (u) {
+          p.customerPhone = u.phone || u.addresses?.find(a => a?.phone)?.phone || '';
+          if (!p.customerName && u.name) p.customerName = u.name;
+        }
+      }
+    }
+    res.json(parchis);
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 app.get("/parchis/user/:userId", requireUser, async (req, res) => {
@@ -1822,8 +1842,12 @@ app.post("/parchis/:id/send-bill", requireShop, async (req, res) => {
     parchi.status = 'quoted';
     await parchi.save();
 
-    // Tell the customer their bill is ready.
+    let customerPhone = '';
     if (parchi.userId && mongoose.isValidObjectId(parchi.userId)) {
+      const customerUser = await User.findById(parchi.userId).select('phone addresses.phone').lean();
+      if (customerUser) {
+        customerPhone = customerUser.phone || customerUser.addresses?.find(a => a?.phone)?.phone || '';
+      }
       const title = '🧾 Your Bill is Ready';
       const body = `${shop.name || 'The shop'} prepared your parchi: ₹${totalAmount}. Tap to pay or choose pay-on-pickup.`;
       try {
@@ -1832,7 +1856,7 @@ app.post("/parchis/:id/send-bill", requireShop, async (req, res) => {
       } catch (e) { console.log('parchi bill notify skipped:', e.message); }
     }
 
-    res.json({ success: true, parchi });
+    res.json({ success: true, parchi, customerPhone });
   } catch (err) {
     console.error('send-bill error:', err);
     res.status(500).json({ error: err.message });
