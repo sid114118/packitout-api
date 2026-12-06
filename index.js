@@ -5046,6 +5046,58 @@ app.delete("/shops/:shopId/inventory/:productId", requireShop, async (req, res) 
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
+// 📦 Paginated Master Catalog products NOT yet in this shop's inventory
+app.get("/shops/:shopId/available-master-products", requireShop, async (req, res) => {
+  try {
+    if (req.shop._id.toString() !== req.params.shopId) {
+      return res.status(403).json({ error: "Cannot view another shop's catalog" });
+    }
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const limit = Math.min(200, Math.max(1, parseInt(req.query.limit, 10) || 50));
+    const qRaw = String(req.query.q || "").trim().toLowerCase();
+    const tokens = qRaw ? qRaw.split(/\s+/).filter(Boolean).slice(0, 6) : [];
+
+    const [shop, allMaster] = await Promise.all([
+      Shop.findById(req.params.shopId).select("inventory.product").lean(),
+      getMasterCatalogCached(),
+    ]);
+    if (!shop) return res.status(404).json({ error: "Shop not found." });
+
+    const inShopIds = new Set(
+      (shop.inventory || [])
+        .map(item => (item?.product ? String(item.product) : ""))
+        .filter(Boolean)
+    );
+
+    const missing = [];
+    for (const m of allMaster) {
+      if (!m || !m._id) continue;
+      if (inShopIds.has(String(m._id))) continue;
+      if (tokens.length > 0) {
+        const hay = `${m.name || ""} ${m.brand || ""} ${m.category || ""} ${m.subCategory || ""} ${m.barcode || ""}`.toLowerCase();
+        if (!tokens.every(t => hay.includes(t))) continue;
+      }
+      missing.push(m);
+    }
+
+    const totalMissing = missing.length;
+    const skip = (page - 1) * limit;
+    const items = missing.slice(skip, skip + limit);
+
+    res.json({
+      items,
+      totalMissing,
+      totalCatalog: allMaster.length,
+      page,
+      limit,
+      totalPages: Math.max(1, Math.ceil(totalMissing / limit)),
+      hasMore: skip + items.length < totalMissing,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // 🔫 Scan-to-Link Barcode: permanently links a scanned barcode to an existing MasterProduct
 // AND adds/updates it in the shop's inventory in one step! Requires Admin-granted canUseBarcodeScanner.
 app.post("/shops/:shopId/barcode-link", requireShop, async (req, res) => {
