@@ -4658,6 +4658,81 @@ app.patch("/shops/:id/location", requireShop, async (req, res) => {
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
+// Reverse-geocode GPS coordinates to a readable local address via OpenStreetMap Nominatim.
+// Cached per ~11m grid cell for 24h to respect Nominatim's rate-limit policy.
+const reverseGeocodeCache = new Map();
+const REVERSE_GEOCODE_TTL_MS = 24 * 60 * 60 * 1000;
+
+const parseNominatimAddress = (data) => {
+  const addr = data?.address || {};
+  const dedupe = (parts) => {
+    const seen = new Set();
+    const out = [];
+    for (const raw of parts) {
+      const val = String(raw || '').trim();
+      if (!val) continue;
+      const key = val.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        out.push(val);
+      }
+    }
+    return out;
+  };
+
+  const street = [addr.house_number, addr.road || addr.pedestrian || addr.residential].filter(Boolean).join(' ');
+  const locality = addr.neighbourhood || addr.suburb || addr.quarter || addr.hamlet || '';
+  const city = addr.city || addr.town || addr.village || addr.county || addr.state_district || '';
+  const state = addr.state || '';
+  const rawPin = String(addr.postcode || '').replace(/\s+/g, '');
+  const pincode = /^\d{6}$/.test(rawPin) ? rawPin : '';
+
+  const line1Parts = dedupe([street, locality, city]);
+  const line2Parts = dedupe([locality, city, state]);
+  const fallbackName = String(data?.display_name || '').split(',').slice(0, 3).map(s => s.trim()).filter(Boolean).join(', ');
+
+  return {
+    line1: line1Parts.join(', ') || fallbackName,
+    line2: line2Parts.join(', '),
+    pincode,
+  };
+};
+
+app.get("/geocode/reverse", async (req, res) => {
+  try {
+    const lat = Number(req.query.lat);
+    const lng = Number(req.query.lng);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) {
+      return res.status(400).json({ error: "Invalid lat/lng" });
+    }
+
+    const cacheKey = `${lat.toFixed(4)},${lng.toFixed(4)}`;
+    const cached = reverseGeocodeCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return res.json(cached.data);
+    }
+
+    const url = `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${encodeURIComponent(lat)}&lon=${encodeURIComponent(lng)}&addressdetails=1&accept-language=en`;
+    const upstream = await fetch(url, {
+      headers: { "User-Agent": "PackItOut/1.0 (https://packitout.in)" },
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!upstream.ok) {
+      return res.status(502).json({ error: "Reverse geocoding service unavailable" });
+    }
+
+    const json = await upstream.json();
+    const parsed = parseNominatimAddress(json);
+    if (reverseGeocodeCache.size >= 500) {
+      reverseGeocodeCache.clear();
+    }
+    reverseGeocodeCache.set(cacheKey, { data: parsed, expiresAt: Date.now() + REVERSE_GEOCODE_TTL_MS });
+    res.json(parsed);
+  } catch (err) {
+    res.status(502).json({ error: "Reverse geocoding failed" });
+  }
+});
+
 const getPopulatedShop = (shopId) => {
   invalidateShopLeanMenuCache(shopId);
   return Shop.findById(shopId)
