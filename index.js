@@ -2140,7 +2140,7 @@ const computeTrustedTotal = async (shopId, items, coinsUsed) => {
 
     if (hasCombos) {
       const shopDoc = await Shop.findById(shopId)
-        .select('name isOpen acceptsPreOrders upiId inventory combos')
+        .select('name isOpen acceptsPreOrders upiId deliveryEnabledByAdmin deliveryActive deliveryFee inventory combos')
         .lean();
       if (!shopDoc) throw new Error("Shop not found");
       shop = shopDoc;
@@ -2177,6 +2177,9 @@ const computeTrustedTotal = async (shopId, items, coinsUsed) => {
             isOpen: 1,
             acceptsPreOrders: 1,
             upiId: 1,
+            deliveryEnabledByAdmin: 1,
+            deliveryActive: 1,
+            deliveryFee: 1,
             combos: 1,
             inventory: {
               $filter: {
@@ -4853,7 +4856,7 @@ app.get("/shops/:id/menu/lean", async (req, res) => {
     }
 
     const promise = Shop.findById(sid)
-      .select('name isOpen acceptsPreOrders isAcceptingOrders shopImage operatingHours fullAddress pincode upiId rating totalReviews inventoryMode inventory.product inventory.sellingPrice inventory.inStock inventory.isFeatured inventory.featuredRank combos')
+      .select('name isOpen acceptsPreOrders isAcceptingOrders shopImage operatingHours fullAddress pincode upiId rating totalReviews deliveryEnabledByAdmin deliveryActive deliveryFee inventoryMode inventory.product inventory.sellingPrice inventory.inStock inventory.isFeatured inventory.featuredRank combos')
       .populate({ path: 'inventory.product', select: SHOP_FEED_LEAN_PRODUCT_SELECT })
       .populate({ path: 'combos.productIds', select: SHOP_FEED_LEAN_PRODUCT_SELECT })
       .lean()
