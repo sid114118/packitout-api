@@ -4717,7 +4717,7 @@ app.get("/geocode/reverse", async (req, res) => {
 
     const url = `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${encodeURIComponent(lat)}&lon=${encodeURIComponent(lng)}&addressdetails=1&accept-language=en`;
     const upstream = await fetch(url, {
-      headers: { "User-Agent": "Zeepzy/1.0 (https://packitout.in)" },
+      headers: { "User-Agent": "Zeepzy/1.0 (https://zeepzy.in)" },
       signal: AbortSignal.timeout(5000),
     });
     if (!upstream.ok) {
