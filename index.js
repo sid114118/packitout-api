@@ -1208,7 +1208,7 @@ app.get("/user-events/:userId", async (req, res) => {
   }
 });
 
-app.get("/ping", (req, res) => res.send("PackItOut Server is ALIVE! 🟢"));
+app.get("/ping", (req, res) => res.send("Zeepzy Server is ALIVE! 🟢"));
 
 // --- NOTIFICATION ROUTES ---
 // Bearer-token gated — :userId / :shopId must match the session that's asking.
@@ -3878,7 +3878,7 @@ app.post("/complaints/:id/replies", requireShopOrAdmin2, async (req, res) => {
     let authorType, authorName;
     if (req.isAdmin) {
       authorType = 'admin';
-      authorName = (req.body.authorName || 'PackItOut Support').toString().slice(0, 120);
+      authorName = (req.body.authorName || 'Zeepzy Support').toString().slice(0, 120);
     } else {
       // Shop reply — must own the complaint.
       const complaintShopId = complaint.shopId ? complaint.shopId.toString() : '';
@@ -3901,7 +3901,7 @@ app.post("/complaints/:id/replies", requireShopOrAdmin2, async (req, res) => {
 
     // Notify the customer who filed it.
     if (complaint.userId) {
-      const who = authorType === 'shop' ? 'The shop' : 'PackItOut support';
+      const who = authorType === 'shop' ? 'The shop' : 'Zeepzy support';
       const title = "📣 Reply to your complaint";
       const body = `${who} replied: ${message.trim().slice(0, 120)}`;
       try {
@@ -4717,7 +4717,7 @@ app.get("/geocode/reverse", async (req, res) => {
 
     const url = `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${encodeURIComponent(lat)}&lon=${encodeURIComponent(lng)}&addressdetails=1&accept-language=en`;
     const upstream = await fetch(url, {
-      headers: { "User-Agent": "PackItOut/1.0 (https://packitout.in)" },
+      headers: { "User-Agent": "Zeepzy/1.0 (https://packitout.in)" },
       signal: AbortSignal.timeout(5000),
     });
     if (!upstream.ok) {
@@ -8275,12 +8275,12 @@ async function fireEscalationTier(order, tier) {
     const msg = `🚨 Order #${shortId} (₹${amount}) is still unaccepted. Tap Accept or Cancel immediately.`;
     await Notification.create({ shopId, orderId: order._id, type: 'new_order', title, message: msg });
     await sendPushNotification(shopId, title, msg);
-    if (shopPhone) await sendSmsToPhone(shopPhone, `PackItOut: Order #${shortId} (Rs.${amount}) waiting. Open app & accept now.`);
+    if (shopPhone) await sendSmsToPhone(shopPhone, `Zeepzy: Order #${shortId} (Rs.${amount}) waiting. Open app & accept now.`);
     return;
   }
 
   if (tier.tier === 2) {
-    const script = `This is an urgent call from PackItOut. Order ${shortId} for rupees ${amount} is still waiting for your acceptance. Please open the app and accept or cancel the order immediately.`;
+    const script = `This is an urgent call from Zeepzy. Order ${shortId} for rupees ${amount} is still waiting for your acceptance. Please open the app and accept or cancel the order immediately.`;
     if (shopPhone) await placeVoiceCallToPhone(shopPhone, script);
     const title = '📞 AUTO-CALL PLACED';
     const msg = `Automated call sent for Order #${shortId} — please respond.`;
