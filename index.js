@@ -248,6 +248,8 @@ const shopSchema = new mongoose.Schema({
   canAddMasterProducts: { type: Boolean, default: false },
   canUseBarcodeScanner: { type: Boolean, default: false },
   canUseCounterPos: { type: Boolean, default: false },
+  coinsRedeemEnabled: { type: Boolean, default: true },
+  coinsEarnEnabled: { type: Boolean, default: true },
   deliveryEnabledByAdmin: { type: Boolean, default: false },
   deliveryActive: { type: Boolean, default: false },
   deliveryMinOrder: { type: Number, default: 0 },
@@ -723,6 +725,111 @@ const rankingConfigSchema = new mongoose.Schema({
   updatedAt: { type: Date, default: Date.now },
 });
 const RankingConfig = mongoose.model("RankingConfig", rankingConfigSchema);
+
+// 🪙 COIN CONFIG (singleton)
+// Controls global loyalty coin earning, redemption rates, caps, and bonuses.
+const coinConfigSchema = new mongoose.Schema({
+  singleton: { type: String, default: 'main', unique: true, index: true },
+  enabled: { type: Boolean, default: true },
+  coinsPerRupee: { type: Number, default: 10 },
+  maxDiscountPercent: { type: Number, default: 10 },
+  minOrderToRedeem: { type: Number, default: 0 },
+  onlineEarnRupeesPerCoin: { type: Number, default: 10 },
+  minOrderToEarn: { type: Number, default: 0 },
+  posEarnRupeesPerCoin: { type: Number, default: 20 },
+  posMinEarnCoins: { type: Number, default: 2 },
+  posWelcomeBonus: { type: Number, default: 10 },
+  referralBonusCoins: { type: Number, default: 50 },
+  updatedAt: { type: Date, default: Date.now },
+});
+const CoinConfig = mongoose.model("CoinConfig", coinConfigSchema);
+
+const DEFAULT_COIN_CONFIG = {
+  enabled: true,
+  coinsPerRupee: 10,
+  maxDiscountPercent: 10,
+  minOrderToRedeem: 0,
+  onlineEarnRupeesPerCoin: 10,
+  minOrderToEarn: 0,
+  posEarnRupeesPerCoin: 20,
+  posMinEarnCoins: 2,
+  posWelcomeBonus: 10,
+  referralBonusCoins: 50,
+};
+
+const normalizeCoinConfig = (raw = {}) => {
+  const num = (v, def, min = 0, max = 100000) => {
+    const n = Number(v);
+    if (!Number.isFinite(n)) return def;
+    return Math.min(max, Math.max(min, n));
+  };
+  return {
+    enabled: raw.enabled !== false,
+    coinsPerRupee: num(raw.coinsPerRupee, DEFAULT_COIN_CONFIG.coinsPerRupee, 1, 1000),
+    maxDiscountPercent: num(raw.maxDiscountPercent, DEFAULT_COIN_CONFIG.maxDiscountPercent, 0, 100),
+    minOrderToRedeem: num(raw.minOrderToRedeem, DEFAULT_COIN_CONFIG.minOrderToRedeem, 0, 100000),
+    onlineEarnRupeesPerCoin: num(raw.onlineEarnRupeesPerCoin, DEFAULT_COIN_CONFIG.onlineEarnRupeesPerCoin, 1, 10000),
+    minOrderToEarn: num(raw.minOrderToEarn, DEFAULT_COIN_CONFIG.minOrderToEarn, 0, 100000),
+    posEarnRupeesPerCoin: num(raw.posEarnRupeesPerCoin, DEFAULT_COIN_CONFIG.posEarnRupeesPerCoin, 1, 10000),
+    posMinEarnCoins: Math.floor(num(raw.posMinEarnCoins, DEFAULT_COIN_CONFIG.posMinEarnCoins, 0, 1000)),
+    posWelcomeBonus: Math.floor(num(raw.posWelcomeBonus, DEFAULT_COIN_CONFIG.posWelcomeBonus, 0, 10000)),
+    referralBonusCoins: Math.floor(num(raw.referralBonusCoins, DEFAULT_COIN_CONFIG.referralBonusCoins, 0, 10000)),
+    updatedAt: raw.updatedAt || new Date(),
+  };
+};
+
+let coinConfigCache = { data: null, expiresAt: 0 };
+const getCoinConfig = async () => {
+  if (coinConfigCache.data && Date.now() < coinConfigCache.expiresAt) {
+    return coinConfigCache.data;
+  }
+  let doc = await CoinConfig.findOne({ singleton: 'main' }).lean();
+  if (!doc) {
+    doc = await CoinConfig.create({ singleton: 'main', ...DEFAULT_COIN_CONFIG });
+    doc = doc.toObject();
+  }
+  const normalized = normalizeCoinConfig(doc);
+  coinConfigCache = { data: normalized, expiresAt: Date.now() + 60 * 1000 };
+  return normalized;
+};
+
+const computeCoinRedemption = (subtotal, requestedCoins, coinConfig, shop) => {
+  const safeSubtotal = Math.max(0, Number(subtotal) || 0);
+  if (!coinConfig?.enabled || shop?.coinsRedeemEnabled === false || safeSubtotal < (coinConfig.minOrderToRedeem || 0)) {
+    return { actualCoinsUsed: 0, coinDiscount: 0 };
+  }
+  const maxDiscountAllowed = safeSubtotal * ((coinConfig.maxDiscountPercent || 0) / 100);
+  const maxCoinsConsumable = Math.floor(maxDiscountAllowed * (coinConfig.coinsPerRupee || 10));
+  const safeReq = Math.max(0, Math.floor(Number(requestedCoins) || 0));
+  const actualCoinsUsed = Math.min(safeReq, maxCoinsConsumable);
+  const coinDiscount = Number((actualCoinsUsed / (coinConfig.coinsPerRupee || 10)).toFixed(2));
+  return { actualCoinsUsed, coinDiscount };
+};
+
+const computeOnlineEarnedCoins = (orderTotal, coinConfig, shop) => {
+  const safeTotal = Math.max(0, Number(orderTotal) || 0);
+  if (!coinConfig?.enabled || shop?.coinsEarnEnabled === false || safeTotal < (coinConfig.minOrderToEarn || 0)) {
+    return 0;
+  }
+  return Math.floor(safeTotal / (coinConfig.onlineEarnRupeesPerCoin || 10));
+};
+
+const computePosEarnedCoins = (finalTotal, coinConfig, shop, isNewCustomer) => {
+  const safeTotal = Math.max(0, Number(finalTotal) || 0);
+  if (!coinConfig?.enabled || shop?.coinsEarnEnabled === false) {
+    return 0;
+  }
+  let baseEarned = 0;
+  if (safeTotal >= (coinConfig.minOrderToEarn || 0)) {
+    const rate = coinConfig.posEarnRupeesPerCoin || 20;
+    const minCoins = coinConfig.posMinEarnCoins ?? 2;
+    baseEarned = safeTotal >= rate
+      ? Math.max(minCoins, Math.floor(safeTotal / rate))
+      : (minCoins > 0 ? 1 : 0);
+  }
+  const welcomeBonus = isNewCustomer ? (coinConfig.posWelcomeBonus || 0) : 0;
+  return baseEarned + welcomeBonus;
+};
 
 // 🛒 SHARED BASKETS
 const sharedBasketSchema = new mongoose.Schema({
@@ -2140,7 +2247,7 @@ const computeTrustedTotal = async (shopId, items, coinsUsed) => {
 
     if (hasCombos) {
       const shopDoc = await Shop.findById(shopId)
-        .select('name isOpen acceptsPreOrders upiId deliveryEnabledByAdmin deliveryActive deliveryFee inventory combos')
+        .select('name isOpen acceptsPreOrders upiId deliveryEnabledByAdmin deliveryActive deliveryFee coinsRedeemEnabled coinsEarnEnabled inventory combos')
         .lean();
       if (!shopDoc) throw new Error("Shop not found");
       shop = shopDoc;
@@ -2180,6 +2287,8 @@ const computeTrustedTotal = async (shopId, items, coinsUsed) => {
             deliveryEnabledByAdmin: 1,
             deliveryActive: 1,
             deliveryFee: 1,
+            coinsRedeemEnabled: 1,
+            coinsEarnEnabled: 1,
             combos: 1,
             inventory: {
               $filter: {
@@ -2309,14 +2418,10 @@ const computeTrustedTotal = async (shopId, items, coinsUsed) => {
     });
   }
 
-  // Coins: 10 coins = ₹1, capped at 10% of item total (mirrors Cart.jsx logic).
-  // If the user tries to spend more than the 10% cap allows, the extra coins
-  // are NOT debited — old behaviour silently burned the surplus.
-  const requestedCoins = Math.max(0, Math.floor(Number(coinsUsed) || 0));
-  const maxDiscountAllowed = itemTotal * 0.10;
-  const maxCoinsConsumable = Math.floor(maxDiscountAllowed * 10);
-  const actualCoinsUsed = Math.min(requestedCoins, maxCoinsConsumable);
-  const coinDiscount = actualCoinsUsed / 10;
+  // Coins: dynamically governed by CoinConfig + shop.coinsRedeemEnabled.
+  // If disabled globally or for this shop, actualCoinsUsed is strictly 0.
+  const coinConfig = await getCoinConfig();
+  const { actualCoinsUsed, coinDiscount } = computeCoinRedemption(itemTotal, coinsUsed, coinConfig, shop);
   const finalAmount = Math.max(0, Number((itemTotal - coinDiscount).toFixed(2)));
 
   return { itemTotal, coinDiscount, finalAmount, trustedItems, coinsUsed: actualCoinsUsed, shop };
@@ -2667,13 +2772,21 @@ app.patch("/orders/:id", requireShop, async (req, res) => {
     const isFinalNow = nextStatus === "Picked Up ✅" || nextStatus === "Delivered ✅";
     if (isFinalNow && !order.coinsAwarded) {
       const safeAmount = Number(order.totalAmount) || 0;
-      const earnedCoins = Math.floor(safeAmount / 10);
+      const [coinConfig, orderShop] = await Promise.all([
+        getCoinConfig(),
+        Shop.findById(order.shopId).select('coinsEarnEnabled').lean()
+      ]);
+      const earnedCoins = computeOnlineEarnedCoins(safeAmount, coinConfig, orderShop);
       const claim = await Order.updateOne(
         { _id: order._id, coinsAwarded: { $ne: true } },
-        { $set: { coinsAwarded: true } }
+        { $set: { coinsAwarded: true, coinsEarned: earnedCoins } }
       );
-      if (claim.modifiedCount === 1 && earnedCoins > 0 && order.userId && mongoose.Types.ObjectId.isValid(order.userId)) {
-        await User.findByIdAndUpdate(order.userId, { $inc: { coins: earnedCoins } });
+      if (claim.modifiedCount === 1) {
+        order.coinsAwarded = true;
+        order.coinsEarned = earnedCoins;
+        if (earnedCoins > 0 && order.userId && mongoose.Types.ObjectId.isValid(order.userId)) {
+          await User.findByIdAndUpdate(order.userId, { $inc: { coins: earnedCoins } });
+        }
       }
     }
 
@@ -2734,13 +2847,21 @@ app.post("/orders/:id/verify-delivery-otp", requireShop, async (req, res) => {
     const nextStatus = "Delivered ✅";
     if (!order.coinsAwarded) {
       const safeAmount = Number(order.totalAmount) || 0;
-      const earnedCoins = Math.floor(safeAmount / 10);
+      const [coinConfig, orderShop] = await Promise.all([
+        getCoinConfig(),
+        Shop.findById(order.shopId).select('coinsEarnEnabled').lean()
+      ]);
+      const earnedCoins = computeOnlineEarnedCoins(safeAmount, coinConfig, orderShop);
       const claim = await Order.updateOne(
         { _id: order._id, coinsAwarded: { $ne: true } },
-        { $set: { coinsAwarded: true } }
+        { $set: { coinsAwarded: true, coinsEarned: earnedCoins } }
       );
-      if (claim.modifiedCount === 1 && earnedCoins > 0 && order.userId && mongoose.Types.ObjectId.isValid(order.userId)) {
-        await User.findByIdAndUpdate(order.userId, { $inc: { coins: earnedCoins } });
+      if (claim.modifiedCount === 1) {
+        order.coinsAwarded = true;
+        order.coinsEarned = earnedCoins;
+        if (earnedCoins > 0 && order.userId && mongoose.Types.ObjectId.isValid(order.userId)) {
+          await User.findByIdAndUpdate(order.userId, { $inc: { coins: earnedCoins } });
+        }
       }
     }
 
@@ -4063,13 +4184,17 @@ app.post("/register", async (req, res) => {
     const refCode = baseName + Math.floor(1000 + Math.random() * 9000);
     let startingCoins = 0;
     if (referredBy) {
-      // Atomic $inc instead of read-modify-write — two concurrent registrations
-      // with the same code used to award the referrer only once across both.
-      const result = await User.updateOne(
-        { referralCode: referredBy },
-        { $inc: { coins: 50 } }
-      );
-      if (result.matchedCount === 1) startingCoins = 50;
+      const coinConfig = await getCoinConfig();
+      const refBonus = coinConfig.enabled ? (coinConfig.referralBonusCoins || 0) : 0;
+      if (refBonus > 0) {
+        // Atomic $inc instead of read-modify-write — two concurrent registrations
+        // with the same code used to award the referrer only once across both.
+        const result = await User.updateOne(
+          { referralCode: referredBy },
+          { $inc: { coins: refBonus } }
+        );
+        if (result.matchedCount === 1) startingCoins = refBonus;
+      }
     }
 
     const passwordHash = await bcrypt.hash(password, 10);
@@ -4830,7 +4955,7 @@ app.get("/shops/:id/checkout-info", async (req, res) => {
       return res.status(400).json({ error: "Invalid shop id" });
     }
     const shop = await Shop.findById(req.params.id)
-      .select('name isOpen acceptsPreOrders isAcceptingOrders shopImage operatingHours fullAddress pincode upiId gst fssai deliveryEnabledByAdmin deliveryActive deliveryMinOrder deliveryFee deliveryMaxDistanceKm deliveryEstimatedMins inventory.product inventory.inStock inventory.sellingPrice')
+      .select('name isOpen acceptsPreOrders isAcceptingOrders shopImage operatingHours fullAddress pincode upiId gst fssai coinsRedeemEnabled coinsEarnEnabled deliveryEnabledByAdmin deliveryActive deliveryMinOrder deliveryFee deliveryMaxDistanceKm deliveryEstimatedMins inventory.product inventory.inStock inventory.sellingPrice')
       .lean();
     if (!shop) return res.status(404).json({ error: "Shop not found" });
     res.json(shop);
@@ -4856,7 +4981,7 @@ app.get("/shops/:id/menu/lean", async (req, res) => {
     }
 
     const promise = Shop.findById(sid)
-      .select('name isOpen acceptsPreOrders isAcceptingOrders shopImage operatingHours fullAddress pincode upiId rating totalReviews deliveryEnabledByAdmin deliveryActive deliveryFee inventoryMode inventory.product inventory.sellingPrice inventory.inStock inventory.isFeatured inventory.featuredRank combos')
+      .select('name isOpen acceptsPreOrders isAcceptingOrders shopImage operatingHours fullAddress pincode upiId rating totalReviews coinsRedeemEnabled coinsEarnEnabled deliveryEnabledByAdmin deliveryActive deliveryFee inventoryMode inventory.product inventory.sellingPrice inventory.inStock inventory.isFeatured inventory.featuredRank combos')
       .populate({ path: 'inventory.product', select: SHOP_FEED_LEAN_PRODUCT_SELECT })
       .populate({ path: 'combos.productIds', select: SHOP_FEED_LEAN_PRODUCT_SELECT })
       .lean()
@@ -5743,6 +5868,8 @@ app.post("/shops/:shopId/pos-bills", requireShop, async (req, res) => {
     const manualDiscount = Math.max(0, Math.min(itemSubtotal, Number(req.body?.discountAmount) || 0));
     const afterManualDiscount = Math.max(0, itemSubtotal - manualDiscount);
 
+    const coinConfig = await getCoinConfig();
+
     // Offline-to-Online Customer Lookup & Loyalty Coins Preview
     let customerUser = null;
     let convertedToOnlineUser = false;
@@ -5766,10 +5893,9 @@ app.post("/shops/:shopId/pos-bills", requireShop, async (req, res) => {
       }
 
       if (customerUser && req.body?.redeemCoins && Number(customerUser.coins) > 0) {
-        const maxDiscountAllowed = afterManualDiscount * 0.10;
-        const maxCoinsConsumable = Math.floor(maxDiscountAllowed * 10);
-        actualCoinsUsed = Math.min(Number(customerUser.coins) || 0, maxCoinsConsumable);
-        coinDiscount = actualCoinsUsed / 10;
+        const redeemed = computeCoinRedemption(afterManualDiscount, Number(customerUser.coins) || 0, coinConfig, req.shop);
+        actualCoinsUsed = redeemed.actualCoinsUsed;
+        coinDiscount = redeemed.coinDiscount;
       }
     }
 
@@ -5829,12 +5955,9 @@ app.post("/shops/:shopId/pos-bills", requireShop, async (req, res) => {
     const newTotalDue = round2(previousDue + khataAmount);
 
     if (cleanPhone) {
-      const baseEarned = finalTotal >= 20 ? Math.max(2, Math.floor(finalTotal / 20)) : 1;
-
       if (!customerUser) {
         // 🎉 New Walk-in Customer! Auto-create their Online Store Account + Welcome Bonus Coins
-        const welcomeBonus = 10;
-        earnedCoins = baseEarned + welcomeBonus;
+        earnedCoins = computePosEarnedCoins(finalTotal, coinConfig, req.shop, true);
         const refCode = await generateUniqueReferralCode(cleanName || "WALK");
         customerUser = await User.create({
           name: cleanName || "Valued Customer",
@@ -5847,7 +5970,7 @@ app.post("/shops/:shopId/pos-bills", requireShop, async (req, res) => {
         });
         convertedToOnlineUser = true;
       } else {
-        earnedCoins = baseEarned;
+        earnedCoins = computePosEarnedCoins(finalTotal, coinConfig, req.shop, false);
         const netCoinDelta = earnedCoins - actualCoinsUsed;
         const userUpdates = { primaryShop: req.shop._id };
         if (cleanName && (!customerUser.name || customerUser.name === "Valued Customer" || customerUser.name === "Customer")) {
@@ -7480,6 +7603,7 @@ const SHOP_ADMIN_WRITABLE = [
   'password', 'pincode', 'serviceablePincodes', 'isOpen', 'isAcceptingOrders',
   'fssai', 'gst', 'panNumber', 'upiId', 'inventoryMode', 'canAddMasterProducts',
   'canUseBarcodeScanner', 'canUseCounterPos',
+  'coinsRedeemEnabled', 'coinsEarnEnabled',
   'deliveryEnabledByAdmin', 'deliveryActive', 'deliveryMinOrder', 'deliveryFee',
   'deliveryMaxDistanceKm', 'deliveryEstimatedMins',
 ];
@@ -8226,6 +8350,169 @@ app.put("/ranking-config", requireAdmin, async (req, res) => {
   } catch (err) {
     console.error("ranking-config PUT failed:", err);
     res.status(500).json({ error: "Failed to save config" });
+  }
+});
+
+// ==========================================
+// 🪙 LOYALTY COINS CONFIG & ANALYTICS API
+// ==========================================
+app.get("/coin-config", async (_req, res) => {
+  try {
+    const config = await getCoinConfig();
+    res.json(config);
+  } catch (err) {
+    console.error("coin-config GET failed:", err);
+    res.status(500).json({ error: "Failed to fetch coin config" });
+  }
+});
+
+app.put("/coin-config", requireAdmin, async (req, res) => {
+  try {
+    const normalized = normalizeCoinConfig({ ...(req.body || {}), updatedAt: new Date() });
+    const doc = await CoinConfig.findOneAndUpdate(
+      { singleton: 'main' },
+      { $set: normalized },
+      { new: true, upsert: true }
+    ).lean();
+    const clean = normalizeCoinConfig(doc);
+    coinConfigCache = { data: clean, expiresAt: Date.now() + 60 * 1000 };
+    res.json(clean);
+  } catch (err) {
+    console.error("coin-config PUT failed:", err);
+    res.status(500).json({ error: "Failed to save coin config" });
+  }
+});
+
+app.get("/admin/coins/analytics", requireAdmin, async (req, res) => {
+  try {
+    const range = String(req.query.range || 'all').toLowerCase();
+    const now = new Date();
+    let sinceDate = null;
+    if (range === 'today') {
+      sinceDate = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    } else if (range === '7d') {
+      sinceDate = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
+    } else if (range === '30d') {
+      sinceDate = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000);
+    }
+
+    const orderMatch = {
+      status: { $not: /cancel|reject/i },
+      ...(sinceDate ? { createdAt: { $gte: sinceDate } } : {}),
+    };
+
+    const [coinConfig, shops, perShopStats, walletAgg] = await Promise.all([
+      getCoinConfig(),
+      Shop.find({})
+        .select('name phone pincode isOpen coinsRedeemEnabled coinsEarnEnabled')
+        .sort({ name: 1 })
+        .lean(),
+      Order.aggregate([
+        { $match: orderMatch },
+        {
+          $group: {
+            _id: '$shopId',
+            coinsGiven: { $sum: { $ifNull: ['$coinsEarned', 0] } },
+            onlineCoinsGiven: {
+              $sum: {
+                $cond: [{ $ne: ['$orderSource', 'POS'] }, { $ifNull: ['$coinsEarned', 0] }, 0]
+              }
+            },
+            posCoinsGiven: {
+              $sum: {
+                $cond: [{ $eq: ['$orderSource', 'POS'] }, { $ifNull: ['$coinsEarned', 0] }, 0]
+              }
+            },
+            coinsUsed: { $sum: { $ifNull: ['$coinsUsed', 0] } },
+            earnOrdersCount: {
+              $sum: { $cond: [{ $gt: [{ $ifNull: ['$coinsEarned', 0] }, 0] }, 1, 0] }
+            },
+            redeemOrdersCount: {
+              $sum: { $cond: [{ $gt: [{ $ifNull: ['$coinsUsed', 0] }, 0] }, 1, 0] }
+            },
+            totalOrdersCount: { $sum: 1 },
+          }
+        }
+      ]),
+      User.aggregate([
+        {
+          $group: {
+            _id: null,
+            totalUserWalletCoins: { $sum: { $ifNull: ['$coins', 0] } },
+            usersWithCoins: { $sum: { $cond: [{ $gt: [{ $ifNull: ['$coins', 0] }, 0] }, 1, 0] } },
+          }
+        }
+      ])
+    ]);
+
+    const statsByShopId = new Map();
+    for (const row of perShopStats) {
+      if (row?._id) statsByShopId.set(String(row._id), row);
+    }
+
+    const coinsPerRupee = coinConfig.coinsPerRupee || 10;
+    let totalCoinsIssued = 0;
+    let totalCoinsRedeemed = 0;
+    let ordersWithEarn = 0;
+    let ordersWithRedeem = 0;
+    let totalOrdersAnalyzed = 0;
+
+    const shopRows = shops.map(shop => {
+      const st = statsByShopId.get(String(shop._id)) || {};
+      const coinsGiven = Number(st.coinsGiven) || 0;
+      const onlineCoinsGiven = Number(st.onlineCoinsGiven) || 0;
+      const posCoinsGiven = Number(st.posCoinsGiven) || 0;
+      const coinsUsed = Number(st.coinsUsed) || 0;
+      const earnCount = Number(st.earnOrdersCount) || 0;
+      const redeemCount = Number(st.redeemOrdersCount) || 0;
+      const totalCount = Number(st.totalOrdersCount) || 0;
+
+      totalCoinsIssued += coinsGiven;
+      totalCoinsRedeemed += coinsUsed;
+      ordersWithEarn += earnCount;
+      ordersWithRedeem += redeemCount;
+      totalOrdersAnalyzed += totalCount;
+
+      return {
+        _id: shop._id,
+        name: shop.name,
+        phone: shop.phone,
+        pincode: shop.pincode,
+        isOpen: shop.isOpen !== false,
+        coinsRedeemEnabled: shop.coinsRedeemEnabled !== false,
+        coinsEarnEnabled: shop.coinsEarnEnabled !== false,
+        coinsGiven,
+        onlineCoinsGiven,
+        posCoinsGiven,
+        coinsUsed,
+        discountRupees: Number((coinsUsed / coinsPerRupee).toFixed(2)),
+        earnOrdersCount: earnCount,
+        redeemOrdersCount: redeemCount,
+        totalOrdersCount: totalCount,
+        netCoinsDelta: coinsGiven - coinsUsed,
+      };
+    }).sort((a, b) => (b.coinsGiven + b.coinsUsed) - (a.coinsGiven + a.coinsUsed) || a.name.localeCompare(b.name));
+
+    const walletSummary = walletAgg[0] || {};
+    res.json({
+      range,
+      config: coinConfig,
+      summary: {
+        totalCoinsIssued,
+        totalCoinsRedeemed,
+        totalDiscountRupees: Number((totalCoinsRedeemed / coinsPerRupee).toFixed(2)),
+        netCoinsDelta: totalCoinsIssued - totalCoinsRedeemed,
+        totalUserWalletCoins: Number(walletSummary.totalUserWalletCoins) || 0,
+        usersWithCoins: Number(walletSummary.usersWithCoins) || 0,
+        ordersWithEarn,
+        ordersWithRedeem,
+        totalOrdersAnalyzed,
+      },
+      shops: shopRows,
+    });
+  } catch (err) {
+    console.error("admin/coins/analytics GET failed:", err);
+    res.status(500).json({ error: "Failed to load coin analytics" });
   }
 });
 
