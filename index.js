@@ -364,7 +364,7 @@ masterProductSchema.index({ barcode: 1 });
 masterProductSchema.index({ name: 'text', brand: 'text', searchTags: 'text' });
 const MasterProduct = mongoose.model("MasterProduct", masterProductSchema);
 
-const SHOP_PRODUCT_POPULATE_SELECT = 'name brand category subCategory mrp qnty emoji image isVeg itemGroupId barcode';
+const SHOP_PRODUCT_POPULATE_SELECT = 'name brand category subCategory mrp qnty emoji image isVeg itemGroupId barcode searchTags';
 const SHOP_FEED_LEAN_PRODUCT_SELECT = 'name brand category subCategory mrp qnty emoji image isVeg itemGroupId';
 
 const shopLeanMenuCache = new Map(); // shopId -> { data, expiresAt, inFlight }
@@ -4907,7 +4907,7 @@ const getSlimShop = (shopId) => {
 // ⚡ FIX #2 — Slim inventory helper: populates ONLY inventory (no combos).
 // Used by inventory add/update/delete responses so the caller gets a fresh
 // populated list without the extra combos join.
-const INVENTORY_POPULATE_SELECT = 'name brand category subCategory mrp qnty emoji image isVeg itemGroupId barcode';
+const INVENTORY_POPULATE_SELECT = 'name brand category subCategory mrp qnty emoji image isVeg itemGroupId barcode searchTags';
 const getPopulatedInventory = (shopId) => {
   invalidateShopLeanMenuCache(shopId);
   return Shop.findById(shopId)
@@ -4930,7 +4930,7 @@ app.get("/shops/:id/menu", async (req, res) => {
         res.set("Cache-Control", "private, no-cache");
         const fullShop = await Shop.findById(sid)
           .select('-password -sessionTokens')
-          .populate('inventory.product', 'name brand category subCategory mrp qnty emoji image isVeg itemGroupId barcode')
+          .populate('inventory.product', 'name brand category subCategory mrp qnty emoji image isVeg itemGroupId barcode searchTags')
           .populate('combos.productIds', 'name mrp image qnty')
           .lean();
         return res.json(fullShop);
@@ -4950,7 +4950,7 @@ app.get("/shops/:id/menu", async (req, res) => {
 
     const promise = Shop.findById(sid)
       .select(PUBLIC_MENU_PROJECTION)
-      .populate('inventory.product', 'name brand category subCategory mrp qnty emoji image isVeg itemGroupId barcode')
+      .populate('inventory.product', 'name brand category subCategory mrp qnty emoji image isVeg itemGroupId barcode searchTags')
       .populate('combos.productIds', 'name mrp image qnty')
       .lean()
       .then(doc => {
@@ -5029,64 +5029,434 @@ app.get("/shops/:id/menu/lean", async (req, res) => {
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-// 🛒 SERVER-SIDE GROCERY SYNONYMS & STOP WORDS
+// 🛒 SERVER-SIDE GROCERY SYNONYMS, NORMALIZATION, FUZZY & RELEVANCE ENGINE
 const BACKEND_GROCERY_SYNONYMS = {
-  'haldi': ['turmeric'],
+  'haldi': ['turmeric', 'turmeric powder'],
   'turmeric': ['haldi'],
   'doodh': ['milk'],
   'dudh': ['milk'],
   'milk': ['doodh', 'dudh'],
-  'aata': ['atta', 'flour'],
-  'atta': ['aata', 'flour'],
-  'chawal': ['rice'],
-  'rice': ['chawal'],
-  'namak': ['salt'],
+  'aata': ['atta', 'flour', 'wheat', 'chakki atta'],
+  'atta': ['aata', 'flour', 'wheat', 'chakki atta'],
+  'flour': ['atta', 'aata', 'maida'],
+  'besan': ['gram flour', 'chana flour'],
+  'suji': ['semolina', 'sooji', 'rava'],
+  'sooji': ['semolina', 'suji', 'rava'],
+  'rava': ['semolina', 'suji', 'sooji'],
+  'chawal': ['rice', 'basmati', 'chaawal'],
+  'chaawal': ['rice', 'basmati', 'chawal'],
+  'rice': ['chawal', 'chaawal', 'basmati'],
+  'poha': ['flattened rice', 'chivda', 'pohe'],
+  'dal': ['lentils', 'pulses', 'daal', 'toor', 'arhar', 'moong', 'urad', 'chana'],
+  'daal': ['lentils', 'pulses', 'dal', 'toor', 'arhar', 'moong'],
+  'toor': ['arhar', 'tuvar', 'dal'],
+  'arhar': ['toor', 'tuvar', 'dal'],
+  'moong': ['mung', 'dal'],
+  'chana': ['gram', 'chickpeas', 'chhole', 'chole'],
+  'chole': ['chana', 'chickpeas', 'chhole'],
+  'chhole': ['chana', 'chickpeas', 'chole'],
+  'rajma': ['kidney beans'],
+  'namak': ['salt', 'tata salt'],
   'salt': ['namak'],
-  'tel': ['oil'],
-  'oil': ['tel'],
-  'mirch': ['chilli', 'mirchi'],
-  'mirchi': ['chilli', 'mirch'],
-  'chilli': ['mirch', 'mirchi'],
-  'dhaniya': ['coriander'],
-  'jeera': ['cumin'],
-  'sabun': ['soap'],
-  'soap': ['sabun'],
-  'cheeni': ['sugar', 'chini'],
-  'chini': ['sugar', 'cheeni'],
-  'sugar': ['cheeni', 'chini'],
+  'tel': ['oil', 'cooking oil', 'mustard oil', 'refined oil'],
+  'tail': ['oil', 'tel'],
+  'oil': ['tel', 'cooking oil', 'mustard oil', 'refined oil'],
+  'ghee': ['clarified butter', 'desi ghee'],
+  'butter': ['makhan', 'amul butter'],
+  'makhan': ['butter'],
+  'mirch': ['chilli', 'mirchi', 'chilly'],
+  'mirchi': ['chilli', 'mirch', 'chilly'],
+  'chilli': ['mirch', 'mirchi', 'chilly'],
+  'chilly': ['mirch', 'mirchi', 'chilli'],
+  'dhaniya': ['coriander', 'dhania'],
+  'dhania': ['coriander', 'dhaniya'],
+  'coriander': ['dhaniya', 'dhania'],
+  'jeera': ['cumin', 'zeera'],
+  'zeera': ['cumin', 'jeera'],
+  'cumin': ['jeera', 'zeera'],
+  'hing': ['asafoetida'],
+  'adrak': ['ginger'],
+  'lahsun': ['garlic', 'lassan'],
+  'garlic': ['lahsun', 'lassan'],
+  'elaichi': ['cardamom'],
+  'sabun': ['soap', 'bathing bar', 'body wash'],
+  'soap': ['sabun', 'bathing bar', 'body wash'],
+  'shampoo': ['hair wash'],
+  'cheeni': ['sugar', 'chini', 'shakar'],
+  'chini': ['sugar', 'cheeni', 'shakar'],
+  'sugar': ['cheeni', 'chini', 'shakar'],
+  'gud': ['jaggery', 'gur'],
+  'gur': ['jaggery', 'gud'],
+  'jaggery': ['gud', 'gur'],
   'anda': ['egg', 'eggs'],
   'ande': ['egg', 'eggs'],
-  'egg': ['anda', 'ande'],
-  'eggs': ['anda', 'ande'],
-  'dahi': ['curd'],
-  'curd': ['dahi'],
+  'egg': ['anda', 'ande', 'eggs'],
+  'eggs': ['anda', 'ande', 'egg'],
+  'dahi': ['curd', 'yogurt'],
+  'curd': ['dahi', 'yogurt'],
   'paneer': ['cottage cheese'],
-  'chai': ['tea'],
-  'tea': ['chai'],
-  'paani': ['water'],
-  'pani': ['water'],
-  'water': ['paani', 'pani'],
-  'biskut': ['biscuit'],
-  'biskit': ['biscuit'],
-  'biscuits': ['biscuit'],
-  'chips': ['chip'],
-  'magi': ['maggi'],
-  'noodles': ['noodle', 'maggi'],
-  'pyaz': ['onion'],
-  'aloo': ['potato'],
+  'cheese': ['paneer', 'cheese slice'],
+  'chaas': ['buttermilk', 'lassi'],
+  'lassi': ['buttermilk', 'chaas'],
+  'bread': ['pav', 'bun', 'loaf'],
+  'pav': ['bread', 'bun'],
+  'chai': ['tea', 'chai patti'],
+  'chay': ['tea', 'chai'],
+  'tea': ['chai', 'chai patti'],
+  'coffee': ['nescafe', 'bru'],
+  'paani': ['water', 'mineral water', 'bisleri'],
+  'pani': ['water', 'bisleri'],
+  'water': ['paani', 'pani', 'bisleri'],
+  'cold drink': ['soda', 'coke', 'pepsi', 'sprite', 'soft drink'],
+  'biskut': ['biscuit', 'cookies'],
+  'biskit': ['biscuit', 'cookies'],
+  'biscuit': ['cookies', 'biskut', 'biskit'],
+  'cookies': ['biscuit', 'biskut'],
+  'namkeen': ['bhujia', 'mixture', 'sev', 'chips', 'snacks'],
+  'bhujia': ['namkeen', 'sev'],
+  'chips': ['chip', 'wafers', 'crisps', 'lays', 'kurkure'],
+  'wafers': ['chips', 'chip'],
+  'chocolate': ['chocolates', 'cadbury', 'dairy milk'],
+  'mithai': ['sweets'],
+  'magi': ['maggi', 'noodles'],
+  'maggi': ['noodles', 'noodle', 'magi'],
+  'noodles': ['noodle', 'maggi', 'yippee'],
+  'ketchup': ['sauce', 'tomato sauce'],
+  'sauce': ['ketchup', 'tomato sauce'],
+  'pyaz': ['onion', 'pyaaz', 'kanda'],
+  'pyaaz': ['onion', 'pyaz', 'kanda'],
+  'onion': ['pyaz', 'pyaaz', 'kanda'],
+  'aloo': ['potato', 'aalu', 'batata'],
+  'potato': ['aloo', 'aalu'],
   'tamatar': ['tomato'],
-  'surf': ['detergent'],
-  'detergent': ['surf', 'washing powder'],
-  'colgate': ['toothpaste'],
-  'toothpaste': ['colgate'],
+  'tomato': ['tamatar'],
+  'nimbu': ['lemon'],
+  'lemon': ['nimbu'],
+  'seb': ['apple'],
+  'kela': ['banana'],
+  'aam': ['mango'],
+  'agarbatti': ['incense sticks', 'dhoop'],
+  'machis': ['matchbox', 'matches'],
+  'matchbox': ['machis', 'matches'],
+  'surf': ['detergent', 'washing powder'],
+  'detergent': ['surf', 'washing powder', 'tide', 'ariel'],
+  'bartan': ['dishwash', 'vim'],
+  'dishwash': ['vim', 'bartan'],
+  'colgate': ['toothpaste', 'toothbrush', 'paste'],
+  'toothpaste': ['colgate', 'paste'],
+  'harpic': ['toilet cleaner', 'cleaner'],
+  'pocha': ['floor cleaner', 'lizol'],
+  'kaju': ['cashew', 'cashews'],
+  'cashew': ['kaju'],
+  'cashews': ['kaju'],
+  'badam': ['almond', 'almonds'],
+  'badaam': ['almond', 'almonds'],
+  'almond': ['badam', 'badaam'],
+  'almonds': ['badam', 'badaam'],
+  'kishmish': ['raisin', 'raisins'],
+  'raisin': ['kishmish'],
+  'raisins': ['kishmish'],
 };
 
 const BACKEND_STOP_WORDS = new Set([
   'of', 'and', 'the', 'in', 'for', 'with', 'to', 'at', 'by', 'from',
-  'pack', 'packet', 'pkt', 'pcs', 'piece', 'box', 'item',
+  'pack', 'packet', 'pkt', 'pcs', 'pc', 'piece', 'pieces', 'box', 'item', 'unit',
   'wala', 'wali', 'vale', 'wale', 'ka', 'ki', 'ke', 'ko', 'se', 'me', 'mein',
-  'rs', 'rupees', 'gram', 'gm', 'kg', 'ml', 'ltr'
+  'karo', 'chahiye', 'bhejo', 'de', 'do', 'lao', 'rs', 'rupees',
+  'gram', 'gm', 'gms', 'kg', 'kgs', 'ml', 'ltr', 'liter', 'litre'
 ]);
+
+const BACKEND_DIRECT_STEMS = {
+  'eggs': 'egg', 'biscuits': 'biscuit', 'cookies': 'cookie', 'chips': 'chip',
+  'wafers': 'wafer', 'noodles': 'noodle', 'chocolates': 'chocolate', 'soaps': 'soap',
+  'drinks': 'drink', 'juices': 'juice', 'spices': 'spice', 'masalas': 'masala',
+  'pulses': 'pulse', 'dals': 'dal', 'daals': 'daal', 'tomatoes': 'tomato',
+  'potatoes': 'potato', 'onions': 'onion', 'chillies': 'chilli', 'pastas': 'pasta',
+  'diapers': 'diaper', 'pads': 'pad', 'matches': 'match', 'bottles': 'bottle',
+  'pouches': 'pouch', 'packets': 'packet', 'boxes': 'box', 'cashews': 'cashew',
+  'almonds': 'almond', 'raisins': 'raisin',
+};
+const BACKEND_STEM_EXCLUSIONS = new Set(['lays', 'pepsi', 'amul', 'tous', 'status', 'glass', 'grass', 'lotus', 'kiss']);
+
+const backendStemWord = (word) => {
+  if (!word) return '';
+  const w = String(word).toLowerCase().trim();
+  if (w.length <= 3) return w;
+  if (BACKEND_DIRECT_STEMS[w]) return BACKEND_DIRECT_STEMS[w];
+  if (BACKEND_STEM_EXCLUSIONS.has(w)) return w;
+  if (w.endsWith('ies') && w.length > 4) return w.slice(0, -3) + 'y';
+  if (w.endsWith('es') && w.length > 4 && (w.endsWith('shes') || w.endsWith('ches') || w.endsWith('sses') || w.endsWith('xes'))) return w.slice(0, -2);
+  if (w.endsWith('s') && !w.endsWith('ss') && w.length > 3) return w.slice(0, -1);
+  return w;
+};
+
+const normBackendText = (str) => {
+  if (!str) return '';
+  return String(str)
+    .toLowerCase()
+    .replace(/['’]/g, '')
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/(\d+(?:\.\d+)?)\s*(ml|ltr|litres?|liter|l|gms?|grams?|g|kgs?|kg|pieces?|pcs?)\b/g, (_, num, unit) => {
+      let u = unit;
+      if (u === 'gm' || u === 'gms' || u === 'gram' || u === 'grams') u = 'g';
+      else if (u === 'kgs') u = 'kg';
+      else if (u === 'ltr' || u === 'liter' || u === 'litre' || u === 'litres') u = 'l';
+      else if (u === 'pcs' || u === 'piece' || u === 'pieces') u = 'pc';
+      return `${num}${u}`;
+    })
+    .replace(/\s+/g, ' ')
+    .trim();
+};
+
+const escapeBackendRegex = (s) => String(s || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+const hasWordBoundary = (haystack, word) => {
+  if (!haystack || !word) return false;
+  if (haystack === word) return true;
+  const padded = ` ${haystack} `;
+  return padded.includes(` ${word} `);
+};
+
+// Fast bounded Damerau-Levenshtein distance for typo tolerance
+const boundedEditDist = (a, b, maxDist) => {
+  const la = a.length;
+  const lb = b.length;
+  if (Math.abs(la - lb) > maxDist) return maxDist + 1;
+  if (a === b) return 0;
+
+  let prev2 = new Array(lb + 1);
+  let prev = new Array(lb + 1);
+  let curr = new Array(lb + 1);
+  for (let j = 0; j <= lb; j++) prev[j] = j;
+
+  for (let i = 1; i <= la; i++) {
+    curr[0] = i;
+    let rowMin = curr[0];
+    const ca = a.charCodeAt(i - 1);
+    for (let j = 1; j <= lb; j++) {
+      const cb = b.charCodeAt(j - 1);
+      const cost = ca === cb ? 0 : 1;
+      let val = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
+      if (i > 1 && j > 1 && ca === b.charCodeAt(j - 2) && a.charCodeAt(i - 2) === cb) {
+        val = Math.min(val, prev2[j - 2] + 1);
+      }
+      curr[j] = val;
+      if (val < rowMin) rowMin = val;
+    }
+    if (rowMin > maxDist) return maxDist + 1;
+    const tmp = prev2;
+    prev2 = prev;
+    prev = curr;
+    curr = tmp;
+  }
+  return prev[lb];
+};
+
+const prepareBackendSearchQuery = (raw) => {
+  const qRaw = String(raw || '').trim().toLowerCase();
+  const qNorm = normBackendText(qRaw);
+  const rawTokens = qNorm ? qNorm.split(' ').filter(Boolean) : [];
+  const meaningful = rawTokens.filter(t => !BACKEND_STOP_WORDS.has(t));
+  const baseTokens = (meaningful.length > 0 ? meaningful : rawTokens).map(backendStemWord);
+  const cleanTokens = Array.from(new Set(baseTokens)).slice(0, 8);
+
+  const tokenSynGroups = cleanTokens.map(tok => {
+    const set = new Set([tok]);
+    const syns = BACKEND_GROCERY_SYNONYMS[tok];
+    if (Array.isArray(syns)) {
+      syns.forEach(s => {
+        normBackendText(s).split(' ').filter(Boolean).forEach(part => set.add(backendStemWord(part)));
+      });
+    }
+    return Array.from(set);
+  });
+
+  // Phrase-level synonyms (e.g. "cold drink")
+  const phraseSyns = [];
+  const fullPhrase = cleanTokens.join(' ');
+  if (BACKEND_GROCERY_SYNONYMS[fullPhrase]) {
+    BACKEND_GROCERY_SYNONYMS[fullPhrase].forEach(s => phraseSyns.push(normBackendText(s)));
+  }
+
+  const isDairyIntent = cleanTokens.some(t => ['milk', 'doodh', 'dudh', 'curd', 'dahi', 'paneer', 'butter', 'cheese', 'egg', 'anda', 'bread'].includes(t));
+  const isStapleIntent = cleanTokens.some(t => ['atta', 'aata', 'flour', 'rice', 'chawal', 'dal', 'daal', 'oil', 'tel', 'haldi', 'turmeric', 'masala', 'salt', 'namak', 'sugar', 'cheeni'].includes(t));
+
+  return {
+    qRaw,
+    qNorm,
+    qCompact: qNorm.replace(/\s+/g, ''),
+    cleanTokens,
+    tokenSynGroups,
+    phraseSyns,
+    isDairyIntent,
+    isStapleIntent,
+  };
+};
+
+const buildProductSearchDoc = (p) => {
+  const nameNorm = normBackendText(p?.name);
+  const brandNorm = normBackendText(p?.brand);
+  const qntyNorm = normBackendText(p?.qnty);
+  const catNorm = normBackendText(p?.category);
+  const subNorm = normBackendText(p?.subCategory);
+  const tagsRaw = Array.isArray(p?.searchTags) ? p.searchTags.join(' ') : String(p?.searchTags || '');
+  const tagsNorm = normBackendText(tagsRaw);
+  const barcodeLower = String(p?.barcode || '').trim().toLowerCase();
+  const haystack = `${nameNorm} ${brandNorm} ${qntyNorm} ${catNorm} ${subNorm} ${barcodeLower} ${tagsNorm}`.trim();
+  const compactNameBrand = `${nameNorm}${brandNorm}${qntyNorm}`.replace(/\s+/g, '');
+
+  const wordSet = new Set();
+  for (const w of `${nameNorm} ${brandNorm} ${tagsNorm} ${qntyNorm}`.split(' ')) {
+    if (w && w.length >= 3) {
+      wordSet.add(w);
+      const stemmed = backendStemWord(w);
+      if (stemmed.length >= 3) wordSet.add(stemmed);
+    }
+  }
+
+  return {
+    nameNorm,
+    brandNorm,
+    qntyNorm,
+    catNorm,
+    subNorm,
+    tagsNorm,
+    barcodeLower,
+    haystack,
+    compactNameBrand,
+    words: Array.from(wordSet),
+  };
+};
+
+const scoreBackendProduct = (doc, qMeta, allowFuzzy = true) => {
+  if (!doc || !qMeta || qMeta.cleanTokens.length === 0) return 0;
+
+  // 1. Exact or partial barcode hit
+  if (doc.barcodeLower) {
+    if (doc.barcodeLower === qMeta.qRaw) return 1000;
+    if (qMeta.qRaw.length >= 3 && doc.barcodeLower.includes(qMeta.qRaw)) return 550;
+  }
+
+  // 2. False-positive guard: haldi should not match haldiram unless turmeric/haldi word present
+  if (qMeta.cleanTokens.includes('haldi') && !doc.haystack.includes('turmeric') && !hasWordBoundary(doc.nameNorm, 'haldi') && !hasWordBoundary(doc.tagsNorm, 'haldi')) {
+    if (doc.brandNorm.includes('haldiram') || doc.nameNorm.includes('haldiram')) return -1;
+  }
+
+  let directHits = 0;
+  let synonymHits = 0;
+  let fuzzyHits = 0;
+  let fuzzyPenalty = 0;
+
+  for (let i = 0; i < qMeta.cleanTokens.length; i++) {
+    const tok = qMeta.cleanTokens[i];
+    const synGroup = qMeta.tokenSynGroups[i];
+
+    if (doc.haystack.includes(tok) || (tok.length >= 4 && doc.compactNameBrand.includes(tok))) {
+      directHits++;
+      continue;
+    }
+
+    let matchedSyn = false;
+    for (let s = 1; s < synGroup.length; s++) {
+      const syn = synGroup[s];
+      if (hasWordBoundary(doc.haystack, syn) || doc.haystack.includes(syn)) {
+        matchedSyn = true;
+        break;
+      }
+    }
+    if (matchedSyn) {
+      synonymHits++;
+      continue;
+    }
+
+    // Phrase synonym fallback
+    if (qMeta.phraseSyns.some(ps => ps && doc.haystack.includes(ps))) {
+      synonymHits++;
+      continue;
+    }
+
+    // Compact no-space query fallback (e.g. "dairymilk", "parleg")
+    if (qMeta.cleanTokens.length === 1 && qMeta.qCompact.length >= 5 && doc.compactNameBrand.includes(qMeta.qCompact)) {
+      directHits++;
+      continue;
+    }
+
+    // Bounded typo tolerance (only for tokens length >= 4)
+    if (allowFuzzy && tok.length >= 4) {
+      const maxDist = tok.length >= 6 ? 2 : 1;
+      let bestDist = maxDist + 1;
+      for (const w of doc.words) {
+        if (Math.abs(w.length - tok.length) > maxDist) continue;
+        // Require at least first char OR second char match for 1-typo speed & precision
+        if (w.charCodeAt(0) !== tok.charCodeAt(0) && (tok.length < 5 || w.charCodeAt(1) !== tok.charCodeAt(1))) continue;
+        const d = boundedEditDist(tok, w, maxDist);
+        if (d < bestDist) {
+          bestDist = d;
+          if (bestDist === 1) break;
+        }
+      }
+      if (bestDist <= maxDist) {
+        fuzzyHits++;
+        fuzzyPenalty += bestDist * 15;
+        continue;
+      }
+    }
+
+    return -1; // This token didn't match at all
+  }
+
+  let score = 50;
+  if (fuzzyHits > 0 && directHits === 0 && synonymHits === 0) {
+    score = 35 - fuzzyPenalty;
+  } else if (fuzzyHits > 0) {
+    score -= fuzzyPenalty;
+  }
+
+  // Exact / prefix / boundary title boosts
+  if (doc.nameNorm === qMeta.qNorm) score += 320;
+  else if (doc.nameNorm.startsWith(qMeta.qNorm)) score += 190;
+  else if (hasWordBoundary(doc.nameNorm, qMeta.qNorm) || doc.nameNorm.includes(qMeta.qNorm)) score += 120;
+  else if (qMeta.qCompact.length >= 5 && doc.compactNameBrand.includes(qMeta.qCompact)) score += 110;
+
+  for (let i = 0; i < qMeta.cleanTokens.length; i++) {
+    const tok = qMeta.cleanTokens[i];
+    if (hasWordBoundary(doc.nameNorm, tok)) score += 65;
+    else if (doc.nameNorm.includes(tok)) score += 35;
+
+    if (hasWordBoundary(doc.brandNorm, tok)) score += 45;
+    else if (doc.brandNorm.includes(tok)) score += 25;
+
+    if (hasWordBoundary(doc.qntyNorm, tok) || doc.qntyNorm.includes(tok)) score += 45;
+    if (hasWordBoundary(doc.tagsNorm, tok) || doc.tagsNorm.includes(tok)) score += 35;
+    if (doc.catNorm.includes(tok) || doc.subNorm.includes(tok)) score += 15;
+
+    const synGroup = qMeta.tokenSynGroups[i];
+    for (let s = 1; s < synGroup.length; s++) {
+      const syn = synGroup[s];
+      if (hasWordBoundary(doc.nameNorm, syn)) { score += 75; break; }
+      if (hasWordBoundary(doc.tagsNorm, syn)) { score += 35; break; }
+    }
+  }
+
+  // Category intent boost (e.g. "milk" -> Dairy above "Milk Bikis" / "Dairy Milk")
+  if (qMeta.isDairyIntent) {
+    if (doc.catNorm.includes('dairy')) {
+      score += 140;
+      if (['milk', 'curd', 'paneer', 'butter', 'cheese', 'egg'].some(k => hasWordBoundary(doc.nameNorm, k))) {
+        score += 50;
+      }
+    } else if (doc.nameNorm.includes('biscuit') || doc.nameNorm.includes('cookie') || doc.nameNorm.includes('chocolate') || doc.nameNorm.includes('candy') || doc.catNorm.includes('chocolate') || doc.catNorm.includes('sweet')) {
+      score -= 45;
+    }
+  }
+  if (qMeta.isStapleIntent) {
+    if (doc.catNorm.includes('atta') || doc.catNorm.includes('dal') || doc.catNorm.includes('rice') || doc.catNorm.includes('oil') || doc.catNorm.includes('spices') || doc.catNorm.includes('masala')) {
+      score += 120;
+    }
+  }
+
+  return Math.max(1, score);
+};
 
 // 🚀 Server-side paginated search & category/brand filter for a shop's inventory (scales to 10,000+ items)
 app.get("/shops/:id/search", async (req, res) => {
@@ -5094,7 +5464,7 @@ app.get("/shops/:id/search", async (req, res) => {
     if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
       return res.status(400).json({ error: "Invalid shop id" });
     }
-    const qRaw = String(req.query.q || "").trim().toLowerCase();
+    const qRaw = String(req.query.q || "").trim();
     const categoryRaw = String(req.query.category || "").trim().toLowerCase();
     const subCategoryRaw = String(req.query.subCategory || "").trim().toLowerCase();
     const brandRaw = String(req.query.brand || "").trim().toLowerCase();
@@ -5108,18 +5478,7 @@ app.get("/shops/:id/search", async (req, res) => {
       .lean();
     if (!shop) return res.status(404).json({ error: "Shop not found" });
 
-    const rawTokens = qRaw ? qRaw.replace(/[^a-z0-9\s]/g, ' ').split(/\s+/).filter(Boolean) : [];
-    const cleanTokens = rawTokens.filter(t => !BACKEND_STOP_WORDS.has(t));
-    const tokens = cleanTokens.length > 0 ? cleanTokens : rawTokens;
-
-    // Expand synonyms
-    const expandedTokens = new Set(tokens);
-    for (const t of tokens) {
-      if (BACKEND_GROCERY_SYNONYMS[t]) {
-        BACKEND_GROCERY_SYNONYMS[t].forEach(s => expandedTokens.add(s));
-      }
-    }
-
+    const qMeta = qRaw ? prepareBackendSearchQuery(qRaw) : null;
     const matched = [];
 
     for (const inv of (shop.inventory || [])) {
@@ -5132,44 +5491,15 @@ app.get("/shops/:id/search", async (req, res) => {
       if (brandRaw && (p.brand || "").toLowerCase() !== brandRaw) continue;
 
       let score = 0;
-      if (tokens.length > 0) {
-        const nameLower = (p.name || "").toLowerCase();
-        const brandLower = (p.brand || "").toLowerCase();
-        const catLower = (p.category || "").toLowerCase();
-        const subLower = (p.subCategory || "").toLowerCase();
-        const barcodeStr = String(p.barcode || "").toLowerCase();
-        const tagsStr = Array.isArray(p.searchTags) ? p.searchTags.join(" ").toLowerCase() : String(p.searchTags || "").toLowerCase();
-        const haystack = `${nameLower} ${brandLower} ${catLower} ${subLower} ${barcodeStr} ${tagsStr}`;
-
-        // False positive guard: haldi should NOT match haldiram
-        if (tokens.includes('haldi') && !haystack.includes('turmeric') && !nameLower.includes('haldi') && !tagsStr.includes('haldi')) {
-          if (brandLower.includes('haldiram') || nameLower.includes('haldiram')) continue;
-        }
-
-        // Direct token match or synonym match
-        const directMatch = tokens.every(tok => haystack.includes(tok));
-        const synonymMatch = !directMatch && Array.from(expandedTokens).some(tok => haystack.includes(tok));
-
-        if (!directMatch && !synonymMatch) continue;
-
-        if (barcodeStr && barcodeStr === qRaw) score += 200;
-        if (nameLower === qRaw) score += 120;
-        else if (nameLower.startsWith(qRaw)) score += 70;
-        else if (nameLower.includes(qRaw)) score += 40;
-        if (brandLower === qRaw || brandLower.startsWith(qRaw)) score += 30;
-        if (tagsStr.includes(qRaw)) score += 20;
-
-        // Category intent boost
-        if (tokens.some(t => ['milk', 'doodh', 'curd', 'dahi', 'paneer', 'butter', 'egg', 'anda'].includes(t)) && catLower.includes('dairy')) {
-          score += 100;
-        }
-        if (tokens.some(t => ['atta', 'rice', 'dal', 'oil', 'haldi', 'turmeric', 'masala', 'salt', 'sugar'].includes(t)) && (catLower.includes('atta') || catLower.includes('dal') || catLower.includes('spices'))) {
-          score += 100;
-        }
+      if (qMeta && qMeta.cleanTokens.length > 0) {
+        const doc = buildProductSearchDoc(p);
+        score = scoreBackendProduct(doc, qMeta, true);
+        if (score <= 0) continue;
       }
 
-      if (inv.inStock !== false) score += 10;
-      if (inv.isFeatured) score += 5;
+      if (inv.inStock !== false) score += 40;
+      else score -= 80;
+      if (inv.isFeatured) score += 15;
 
       const mrpVal = Number(p.mrp) || 0;
       const sellVal = Number(inv.sellingPrice) || mrpVal;
@@ -5299,6 +5629,7 @@ app.delete("/shops/:shopId/inventory/:productId", requireShop, async (req, res) 
 });
 
 // 📦 Paginated Master Catalog products NOT yet in this shop's inventory
+// Supports relevance ranking, pack size (qnty), searchTags, Hinglish synonyms, stemming, and typo tolerance.
 app.get("/shops/:shopId/available-master-products", requireShop, async (req, res) => {
   try {
     if (req.shop._id.toString() !== req.params.shopId) {
@@ -5306,14 +5637,15 @@ app.get("/shops/:shopId/available-master-products", requireShop, async (req, res
     }
     const page = Math.max(1, parseInt(req.query.page, 10) || 1);
     const limit = Math.min(200, Math.max(1, parseInt(req.query.limit, 10) || 50));
-    const qRaw = String(req.query.q || "").trim().toLowerCase();
-    const tokens = qRaw ? qRaw.split(/\s+/).filter(Boolean).slice(0, 6) : [];
+    const qRaw = String(req.query.q || "").trim();
 
-    const [shop, allMaster] = await Promise.all([
+    const [shop, catalogBundle] = await Promise.all([
       Shop.findById(req.params.shopId).select("inventory.product").lean(),
-      getMasterCatalogCached(),
+      getMasterCatalogWithDocs(),
     ]);
     if (!shop) return res.status(404).json({ error: "Shop not found." });
+
+    const { list: allMaster, searchDocs } = catalogBundle;
 
     const inShopIds = new Set(
       (shop.inventory || [])
@@ -5321,21 +5653,44 @@ app.get("/shops/:shopId/available-master-products", requireShop, async (req, res
         .filter(Boolean)
     );
 
-    const missing = [];
-    for (const m of allMaster) {
-      if (!m || !m._id) continue;
-      if (inShopIds.has(String(m._id))) continue;
-      if (tokens.length > 0) {
-        const hay = `${m.name || ""} ${m.brand || ""} ${m.category || ""} ${m.subCategory || ""} ${m.barcode || ""}`.toLowerCase();
-        if (!tokens.every(t => hay.includes(t))) continue;
+    const qMeta = qRaw ? prepareBackendSearchQuery(qRaw) : null;
+    const hasQuery = Boolean(qMeta && qMeta.cleanTokens.length > 0);
+
+    let items;
+    let totalMissing;
+
+    if (!hasQuery) {
+      const missing = [];
+      for (let i = 0; i < allMaster.length; i++) {
+        const m = allMaster[i];
+        if (!m || !m._id) continue;
+        if (inShopIds.has(String(m._id))) continue;
+        missing.push(m);
       }
-      missing.push(m);
+      totalMissing = missing.length;
+      const skip = (page - 1) * limit;
+      items = missing.slice(skip, skip + limit);
+    } else {
+      const scored = [];
+      for (let i = 0; i < allMaster.length; i++) {
+        const m = allMaster[i];
+        if (!m || !m._id) continue;
+        if (inShopIds.has(String(m._id))) continue;
+        const score = scoreBackendProduct(searchDocs[i], qMeta, true);
+        if (score > 0) {
+          scored.push({ item: m, score });
+        }
+      }
+      scored.sort((a, b) => {
+        if (b.score !== a.score) return b.score - a.score;
+        return (a.item.name || "").localeCompare(b.item.name || "");
+      });
+      totalMissing = scored.length;
+      const skip = (page - 1) * limit;
+      items = scored.slice(skip, skip + limit).map(entry => entry.item);
     }
 
-    const totalMissing = missing.length;
     const skip = (page - 1) * limit;
-    const items = missing.slice(skip, skip + limit);
-
     res.json({
       items,
       totalMissing,
@@ -8061,11 +8416,11 @@ const MASTER_PRODUCT_WRITABLE = [
 ];
 // In-memory cache for the full unfiltered master catalog (invalidated on any create/edit/delete/barcode-link)
 let masterCatalogCache = { data: null, expiresAt: 0, inFlight: null };
-let _masterCache = { data: null, at: 0, inFlight: null };
+let _masterCache = { data: null, searchDocs: null, at: 0, inFlight: null };
 const invalidateMasterCatalogCache = () => {
   masterCatalogCache.data = null;
   masterCatalogCache.expiresAt = 0;
-  _masterCache = { data: null, at: 0, inFlight: null };
+  _masterCache = { data: null, searchDocs: null, at: 0, inFlight: null };
 };
 
 // pickFields / normaliseSearchTags are hoisted near the top of the file so
@@ -8208,22 +8563,24 @@ app.post("/master-products/add-variant", async (req, res, next) => {
   }
 });
 
-async function getMasterCatalogCached() {
-  if (_masterCache.data && Date.now() - _masterCache.at < 5 * 60 * 1000) {
-    return _masterCache.data;
+async function getMasterCatalogWithDocs() {
+  if (_masterCache.data && _masterCache.searchDocs && Date.now() - _masterCache.at < 5 * 60 * 1000) {
+    return { list: _masterCache.data, searchDocs: _masterCache.searchDocs };
   }
   if (_masterCache.inFlight) {
     return _masterCache.inFlight;
   }
   _masterCache.inFlight = MasterProduct.find({})
-    .select("name brand category subCategory section mrp qnty emoji image isVeg itemGroupId barcode")
+    .select("name brand category subCategory section mrp qnty emoji image isVeg itemGroupId barcode searchTags")
     .sort({ name: 1 })
     .lean()
     .then(list => {
+      const searchDocs = list.map(buildProductSearchDoc);
       _masterCache.data = list;
+      _masterCache.searchDocs = searchDocs;
       _masterCache.at = Date.now();
       _masterCache.inFlight = null;
-      return list;
+      return { list, searchDocs };
     })
     .catch(err => {
       _masterCache.inFlight = null;
@@ -8232,18 +8589,24 @@ async function getMasterCatalogCached() {
   return _masterCache.inFlight;
 }
 
+async function getMasterCatalogCached() {
+  const { list } = await getMasterCatalogWithDocs();
+  return list;
+}
+
 // Slim, cached master catalog for feed & search. Detail fields (description, ingredients, nutrition)
 // are lazy-loaded on-demand via GET /master-products/:id when a user opens the ProductModal.
 app.get("/master-products", async (req, res) => {
   try {
     res.set("Cache-Control", "public, max-age=300, stale-while-revalidate=600");
     const qRaw = String(req.query.q || "").trim();
-    const categoryRaw = String(req.query.category || "").trim();
-    const brandRaw = String(req.query.brand || "").trim();
+    const categoryRaw = String(req.query.category || "").trim().toLowerCase();
+    const brandRaw = String(req.query.brand || "").trim().toLowerCase();
     const hasPagination = req.query.page !== undefined || req.query.limit !== undefined;
 
+    const { list: all, searchDocs } = await getMasterCatalogWithDocs();
+
     if (!qRaw && !categoryRaw && !brandRaw) {
-      const all = await getMasterCatalogCached();
       if (hasPagination) {
         const page = Math.max(1, parseInt(req.query.page, 10) || 1);
         const limit = Math.min(200, Math.max(1, parseInt(req.query.limit, 10) || 50));
@@ -8261,42 +8624,38 @@ app.get("/master-products", async (req, res) => {
       return res.json(all);
     }
 
-    const selectFields = "name brand category subCategory section mrp qnty emoji image isVeg itemGroupId barcode";
+    const qMeta = qRaw ? prepareBackendSearchQuery(qRaw) : null;
+    const hasQuery = Boolean(qMeta && qMeta.cleanTokens.length > 0);
+    const scored = [];
 
-    const filter = {};
-    if (categoryRaw) {
-      filter.category = { $regex: escapeRegex(categoryRaw), $options: "i" };
-    }
-    if (brandRaw) {
-      filter.brand = { $regex: `^${escapeRegex(brandRaw)}$`, $options: "i" };
-    }
-    if (qRaw) {
-      const tokens = qRaw.split(/\s+/).filter(Boolean).slice(0, 6);
-      if (tokens.length > 0) {
-        filter.$and = tokens.map(tok => {
-          const rx = new RegExp(escapeRegex(tok), "i");
-          return {
-            $or: [
-              { name: rx },
-              { brand: rx },
-              { category: rx },
-              { subCategory: rx },
-              { barcode: rx },
-              { searchTags: rx },
-            ],
-          };
-        });
+    for (let i = 0; i < all.length; i++) {
+      const m = all[i];
+      if (!m) continue;
+      if (categoryRaw && !(m.category || "").toLowerCase().includes(categoryRaw)) continue;
+      if (brandRaw && (m.brand || "").toLowerCase() !== brandRaw) continue;
+
+      if (hasQuery) {
+        const score = scoreBackendProduct(searchDocs[i], qMeta, true);
+        if (score <= 0) continue;
+        scored.push({ item: m, score });
+      } else {
+        scored.push({ item: m, score: 0 });
       }
+    }
+
+    if (hasQuery) {
+      scored.sort((a, b) => {
+        if (b.score !== a.score) return b.score - a.score;
+        return (a.item.name || "").localeCompare(b.item.name || "");
+      });
     }
 
     if (hasPagination) {
       const page = Math.max(1, parseInt(req.query.page, 10) || 1);
       const limit = Math.min(200, Math.max(1, parseInt(req.query.limit, 10) || 50));
       const skip = (page - 1) * limit;
-      const [items, total] = await Promise.all([
-        MasterProduct.find(filter).select(selectFields).sort({ name: 1 }).skip(skip).limit(limit).lean(),
-        MasterProduct.countDocuments(filter),
-      ]);
+      const total = scored.length;
+      const items = scored.slice(skip, skip + limit).map(entry => entry.item);
       return res.json({
         items,
         total,
@@ -8307,10 +8666,7 @@ app.get("/master-products", async (req, res) => {
       });
     }
 
-    const products = await MasterProduct.find(filter)
-      .select(selectFields)
-      .limit(200) // ⚡ Safety cap
-      .lean();
+    const products = scored.slice(0, 200).map(entry => entry.item);
     res.json(products);
   } catch (err) {
     res.status(500).json({ error: err.message });
