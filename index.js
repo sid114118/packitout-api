@@ -248,6 +248,9 @@ const shopSchema = new mongoose.Schema({
   canAddMasterProducts: { type: Boolean, default: false },
   canUseBarcodeScanner: { type: Boolean, default: false },
   canUseCounterPos: { type: Boolean, default: false },
+  canUseCombos: { type: Boolean, default: true },
+  canRequestCatalogItems: { type: Boolean, default: true },
+  canEditMrp: { type: Boolean, default: true },
   coinsRedeemEnabled: { type: Boolean, default: true },
   coinsEarnEnabled: { type: Boolean, default: true },
   deliveryEnabledByAdmin: { type: Boolean, default: false },
@@ -313,6 +316,28 @@ const productRequestSchema = new mongoose.Schema({
   status: { type: String, default: 'Pending' }
 }, { timestamps: true });
 const ProductRequest = mongoose.model('ProductRequest', productRequestSchema);
+
+const shopCatalogRequestSchema = new mongoose.Schema({
+  shopId: { type: mongoose.Schema.Types.ObjectId, ref: 'Shop', required: true },
+  name: { type: String, required: true, trim: true },
+  brand: { type: String, default: "", trim: true },
+  category: { type: String, default: "", trim: true },
+  subCategory: { type: String, default: "", trim: true },
+  mrp: { type: Number, required: true },
+  qnty: { type: String, default: "", trim: true },
+  barcode: { type: String, default: "", trim: true },
+  emoji: { type: String, default: "" },
+  image: { type: String, default: "" },
+  notes: { type: String, default: "" },
+  status: { type: String, enum: ['Pending', 'Approved', 'Rejected'], default: 'Pending' },
+  rejectionReason: { type: String, default: "" },
+  createdMasterProductId: { type: mongoose.Schema.Types.ObjectId, ref: 'MasterProduct' },
+  reviewedAt: { type: Date }
+}, { timestamps: true });
+shopCatalogRequestSchema.index({ status: 1, createdAt: -1 });
+shopCatalogRequestSchema.index({ shopId: 1, createdAt: -1 });
+shopCatalogRequestSchema.index({ barcode: 1 });
+const ShopCatalogRequest = mongoose.model('ShopCatalogRequest', shopCatalogRequestSchema);
 
 const masterProductSchema = new mongoose.Schema({
   name: String, brand: String, category: String, mrp: Number, qnty: String, emoji: String, image: String,
@@ -5325,6 +5350,103 @@ app.get("/shops/:shopId/available-master-products", requireShop, async (req, res
   }
 });
 
+// 🔍 Fast Full-DB Barcode Lookup: uses MasterProduct { barcode: 1 } index + shop inventory
+app.get("/shops/:shopId/barcode-lookup", requireShop, async (req, res) => {
+  try {
+    if (req.shop._id.toString() !== req.params.shopId) {
+      return res.status(403).json({ error: "Cannot access another shop's inventory" });
+    }
+    if (!req.shop.canUseBarcodeScanner) {
+      return res.status(403).json({ error: "Barcode scanner feature is not enabled for your shop. Ask Admin to enable it." });
+    }
+    const cleanCode = String(req.query.code || "").trim();
+    if (!cleanCode || cleanCode.length < 3) {
+      return res.status(400).json({ error: "Valid barcode is required." });
+    }
+
+    const [matches, shop] = await Promise.all([
+      MasterProduct.find({ barcode: cleanCode })
+        .limit(10)
+        .select(SHOP_PRODUCT_POPULATE_SELECT)
+        .lean(),
+      Shop.findById(req.params.shopId)
+        .select('inventory.product inventory.sellingPrice inventory.inStock inventory.stockCount inventory.isFeatured inventory.featuredRank')
+        .lean(),
+    ]);
+
+    const invMap = new Map();
+    for (const item of (shop?.inventory || [])) {
+      if (item?.product) invMap.set(String(item.product), item);
+    }
+
+    for (const m of matches) {
+      const foundInv = invMap.get(String(m._id));
+      if (foundInv) {
+        return res.json({
+          status: 'in_shop',
+          barcode: cleanCode,
+          masterItem: m,
+          invItem: { ...foundInv, product: m },
+        });
+      }
+    }
+
+    if (matches.length > 0) {
+      return res.json({
+        status: 'in_catalog',
+        barcode: cleanCode,
+        masterItem: matches[0],
+        invItem: null,
+      });
+    }
+
+    return res.json({
+      status: 'unlinked',
+      barcode: cleanCode,
+      masterItem: null,
+      invItem: null,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 🏷️ Shop-Editable Global MasterProduct MRP (gated by Admin permission canEditMrp)
+app.patch("/shops/:shopId/products/:productId/mrp", requireShop, async (req, res) => {
+  try {
+    if (req.shop._id.toString() !== req.params.shopId) {
+      return res.status(403).json({ error: "Cannot edit from another shop" });
+    }
+    if (req.shop.canEditMrp === false) {
+      return res.status(403).json({ error: "Change MRP permission is disabled for your shop. Contact Admin." });
+    }
+    if (!mongoose.isValidObjectId(req.params.productId)) {
+      return res.status(400).json({ error: "Invalid productId." });
+    }
+    const mrpVal = Number(req.body?.mrp);
+    if (!Number.isFinite(mrpVal) || mrpVal <= 0) {
+      return res.status(400).json({ error: "MRP must be a positive number." });
+    }
+
+    const updated = await MasterProduct.findByIdAndUpdate(
+      req.params.productId,
+      { $set: { mrp: mrpVal } },
+      { new: true }
+    ).select(SHOP_PRODUCT_POPULATE_SELECT).lean();
+
+    if (!updated) {
+      return res.status(404).json({ error: "Master product not found." });
+    }
+
+    invalidateMasterCatalogCache();
+    invalidateShopLeanMenuCache();
+
+    res.json({ success: true, product: updated });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // 🔫 Scan-to-Link Barcode: permanently links a scanned barcode to an existing MasterProduct
 // AND adds/updates it in the shop's inventory in one step! Requires Admin-granted canUseBarcodeScanner.
 app.post("/shops/:shopId/barcode-link", requireShop, async (req, res) => {
@@ -7602,7 +7724,8 @@ const SHOP_ADMIN_WRITABLE = [
   'name', 'ownerName', 'fullAddress', 'operatingHours', 'shopImage', 'phone',
   'password', 'pincode', 'serviceablePincodes', 'isOpen', 'isAcceptingOrders',
   'fssai', 'gst', 'panNumber', 'upiId', 'inventoryMode', 'canAddMasterProducts',
-  'canUseBarcodeScanner', 'canUseCounterPos',
+  'canUseBarcodeScanner', 'canUseCounterPos', 'canUseCombos',
+  'canRequestCatalogItems', 'canEditMrp',
   'coinsRedeemEnabled', 'coinsEarnEnabled',
   'deliveryEnabledByAdmin', 'deliveryActive', 'deliveryMinOrder', 'deliveryFee',
   'deliveryMaxDistanceKm', 'deliveryEstimatedMins',
@@ -7685,7 +7808,7 @@ app.post("/master-products/upload-image", async (req, res, next) => {
 }, upload.single('image'), async (req, res) => {
   if (!req.file) return res.status(400).json({ error: "No image provided." });
   try {
-    if (!req.isAdmin && !req.shop?.canAddMasterProducts) {
+    if (!req.isAdmin && !req.shop?.canAddMasterProducts && req.shop?.canRequestCatalogItems === false) {
       return res.status(403).json({ error: "Permission denied." });
     }
     const result = await cloudinary.uploader.upload(req.file.path, {
@@ -7737,6 +7860,188 @@ app.get("/admin/product-requests", requireAdmin, async (req, res) => {
   try {
     const reqs = await ProductRequest.find().populate('userId', 'name phone').populate('shopId', 'name').sort({ createdAt: -1 });
     res.json(reqs);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// --- SHOP-SUBMITTED CATALOG & BARCODE REQUESTS ---
+app.post("/shops/:shopId/catalog-requests", requireShop, async (req, res) => {
+  try {
+    if (req.shop._id.toString() !== req.params.shopId) {
+      return res.status(403).json({ error: "Unauthorized" });
+    }
+    if (req.shop.canRequestCatalogItems === false) {
+      return res.status(403).json({ error: "Submitting items to Admin is disabled for your shop." });
+    }
+    const name = String(req.body?.name || "").trim();
+    const brand = String(req.body?.brand || "").trim();
+    const category = String(req.body?.category || "").trim();
+    const subCategory = String(req.body?.subCategory || "").trim();
+    const qnty = String(req.body?.qnty || "").trim();
+    const barcode = String(req.body?.barcode || "").trim();
+    const emoji = String(req.body?.emoji || "").trim();
+    const image = String(req.body?.image || "").trim();
+    const notes = String(req.body?.notes || "").trim();
+    const mrpVal = Number(req.body?.mrp);
+
+    if (!name) return res.status(400).json({ error: "Product name is required." });
+    if (!Number.isFinite(mrpVal) || mrpVal <= 0) return res.status(400).json({ error: "Valid MRP is required." });
+
+    if (barcode) {
+      const existingMaster = await MasterProduct.findOne({ barcode })
+        .select(SHOP_PRODUCT_POPULATE_SELECT)
+        .lean();
+      if (existingMaster) {
+        return res.status(409).json({
+          error: `Barcode ${barcode} already exists in Master Catalog (${existingMaster.name}).`,
+          existingProduct: existingMaster,
+        });
+      }
+      const existingPending = await ShopCatalogRequest.findOne({
+        shopId: req.params.shopId,
+        barcode,
+        status: 'Pending',
+      }).lean();
+      if (existingPending) {
+        return res.status(409).json({
+          error: `You already submitted a pending request for barcode ${barcode} (${existingPending.name}).`,
+        });
+      }
+    }
+
+    const doc = await ShopCatalogRequest.create({
+      shopId: req.params.shopId,
+      name,
+      brand,
+      category,
+      subCategory,
+      mrp: mrpVal,
+      qnty,
+      barcode,
+      emoji,
+      image,
+      notes,
+      status: 'Pending',
+    });
+
+    res.json({ success: true, request: doc });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get("/shops/:shopId/catalog-requests", requireShop, async (req, res) => {
+  try {
+    if (req.shop._id.toString() !== req.params.shopId) {
+      return res.status(403).json({ error: "Unauthorized" });
+    }
+    const list = await ShopCatalogRequest.find({ shopId: req.params.shopId })
+      .populate('createdMasterProductId', 'name brand mrp qnty barcode image emoji')
+      .sort({ createdAt: -1 })
+      .limit(100)
+      .lean();
+    res.json(list);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get("/admin/catalog-requests", requireAdmin, async (req, res) => {
+  try {
+    const list = await ShopCatalogRequest.find()
+      .populate('shopId', 'name phone pincode')
+      .populate('createdMasterProductId', 'name brand mrp qnty barcode image emoji')
+      .sort({ createdAt: -1 })
+      .limit(300)
+      .lean();
+    res.json(list);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post("/admin/catalog-requests/:id/approve", requireAdmin, async (req, res) => {
+  try {
+    const reqDoc = await ShopCatalogRequest.findById(req.params.id);
+    if (!reqDoc) return res.status(404).json({ error: "Request not found." });
+    if (reqDoc.status === 'Approved') {
+      return res.status(400).json({ error: "This request has already been approved." });
+    }
+
+    const body = req.body || {};
+    const name = String(body.name !== undefined ? body.name : reqDoc.name).trim();
+    const brand = String(body.brand !== undefined ? body.brand : reqDoc.brand).trim();
+    const category = String(body.category !== undefined ? body.category : reqDoc.category).trim();
+    const subCategory = String(body.subCategory !== undefined ? body.subCategory : reqDoc.subCategory).trim();
+    const qnty = String(body.qnty !== undefined ? body.qnty : reqDoc.qnty).trim();
+    const barcode = String(body.barcode !== undefined ? body.barcode : reqDoc.barcode).trim();
+    const emoji = String(body.emoji !== undefined ? body.emoji : reqDoc.emoji).trim();
+    const image = String(body.image !== undefined ? body.image : reqDoc.image).trim();
+    const mrpVal = Number(body.mrp !== undefined ? body.mrp : reqDoc.mrp);
+    const searchTags = normaliseSearchTags(body.searchTags) || [];
+
+    if (!name) return res.status(400).json({ error: "Product name is required." });
+    if (!Number.isFinite(mrpVal) || mrpVal <= 0) return res.status(400).json({ error: "Valid MRP is required." });
+
+    if (barcode && !body.allowDuplicateBarcode) {
+      const existing = await MasterProduct.findOne({ barcode }).select('name brand qnty mrp barcode').lean();
+      if (existing) {
+        return res.status(409).json({
+          error: `Barcode ${barcode} already belongs to "${existing.name}" in Master Catalog.`,
+          existingProduct: existing,
+        });
+      }
+    }
+
+    const created = new MasterProduct({
+      name,
+      brand,
+      category,
+      subCategory,
+      mrp: mrpVal,
+      qnty,
+      barcode,
+      emoji,
+      image,
+      searchTags,
+    });
+    await created.save();
+    invalidateMasterCatalogCache();
+
+    reqDoc.name = name;
+    reqDoc.brand = brand;
+    reqDoc.category = category;
+    reqDoc.subCategory = subCategory;
+    reqDoc.mrp = mrpVal;
+    reqDoc.qnty = qnty;
+    reqDoc.barcode = barcode;
+    reqDoc.emoji = emoji;
+    reqDoc.image = image;
+    reqDoc.status = 'Approved';
+    reqDoc.rejectionReason = '';
+    reqDoc.createdMasterProductId = created._id;
+    reqDoc.reviewedAt = new Date();
+    await reqDoc.save();
+
+    res.json({ success: true, request: reqDoc, product: created });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post("/admin/catalog-requests/:id/reject", requireAdmin, async (req, res) => {
+  try {
+    const reqDoc = await ShopCatalogRequest.findById(req.params.id);
+    if (!reqDoc) return res.status(404).json({ error: "Request not found." });
+    if (reqDoc.status === 'Approved') {
+      return res.status(400).json({ error: "Cannot reject an already approved request." });
+    }
+    reqDoc.status = 'Rejected';
+    reqDoc.rejectionReason = String(req.body?.reason || "").trim();
+    reqDoc.reviewedAt = new Date();
+    await reqDoc.save();
+    res.json({ success: true, request: reqDoc });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
