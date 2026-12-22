@@ -208,6 +208,44 @@ mongoose.connect(MONGO_URI, {
     } catch (e) {
       console.error("⚠️ Order.syncIndexes failed:", e.message);
     }
+
+    // 🔫 One-time idempotent cleanup for the 12 known duplicate-barcode products (6 pairs)
+    // and sync of MasterProduct Partial Unique Index on non-empty barcodes.
+    try {
+      const MasterProductModel = mongoose.model("MasterProduct");
+      const KNOWN_DUPLICATE_BARCODE_PAIRS = [
+        ["8904063251084", ["6afae580a816ea9a9aaf419d", "6afae580a816ea9a9aaf3072"]],
+        ["8901526209637", ["6afae580a816ea9a9aaf31e2", "6afae580a816ea9a9aaf31fe"]],
+        ["8904063227928", ["6afae580a816ea9a9aaf3087", "6afae580a816ea9a9aaf3067"]],
+        ["8904063251077", ["6afae580a816ea9a9aaf3073", "6afae580a816ea9a9aaf439d"]],
+        ["8904109406317", ["6b233ae137549b99e17fdc78", "6b2560c437549b99e181f600"]],
+        ["8904109406348", ["6afae580a816ea9a9aaf3189", "6afae580a816ea9a9aaf318b"]],
+      ];
+      let clearedTotal = 0;
+      for (const [bc, ids] of KNOWN_DUPLICATE_BARCODE_PAIRS) {
+        const cnt = await MasterProductModel.countDocuments({ barcode: bc });
+        if (cnt > 1) {
+          const r = await MasterProductModel.updateMany(
+            { _id: { $in: ids }, barcode: bc },
+            { $set: { barcode: "" } }
+          );
+          clearedTotal += r.modifiedCount || 0;
+        }
+      }
+      if (clearedTotal > 0) {
+        console.log(`🧹 Cleared duplicate barcodes on ${clearedTotal} master products`);
+        if (typeof invalidateMasterCatalogCache === "function") invalidateMasterCatalogCache();
+      }
+
+      const mpIdxRes = await MasterProductModel.syncIndexes();
+      if (Array.isArray(mpIdxRes) && mpIdxRes.length) {
+        console.log("✅ MasterProduct indexes synced — dropped stale:", mpIdxRes);
+      } else {
+        console.log("✅ MasterProduct indexes in sync (partial unique barcode)");
+      }
+    } catch (e) {
+      console.error("⚠️ MasterProduct barcode cleanup / syncIndexes failed:", e.message);
+    }
   })
   .catch(err => console.log(err));
 
@@ -357,7 +395,14 @@ const masterProductSchema = new mongoose.Schema({
 masterProductSchema.index({ name: 1 });
 masterProductSchema.index({ category: 1, name: 1 });
 masterProductSchema.index({ brand: 1 });
-masterProductSchema.index({ barcode: 1 });
+// Enforce unique barcodes ONLY for non-empty strings so products with barcode: "" remain unlimited
+masterProductSchema.index(
+  { barcode: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { barcode: { $type: "string", $gt: "" } },
+  }
+);
 // ⚡ FIX #6 — Compound text index so full-text search on name/brand/searchTags
 // is handled by MongoDB's B-tree rather than a full collection scan. This
 // makes the master catalog search noticeably faster at 1 000 + products.
@@ -365,6 +410,33 @@ masterProductSchema.index({ name: 'text', brand: 'text', searchTags: 'text' });
 const MasterProduct = mongoose.model("MasterProduct", masterProductSchema);
 
 const SHOP_PRODUCT_POPULATE_SELECT = 'name brand category subCategory mrp qnty emoji image isVeg itemGroupId barcode searchTags';
+
+// Shared duplicate-barcode guard helpers for all MasterProduct write routes
+const findBarcodeConflict = async (rawBarcode, excludeProductId = null) => {
+  const clean = String(rawBarcode || "").trim();
+  if (!clean) return null;
+  const query = { barcode: clean };
+  if (excludeProductId && mongoose.isValidObjectId(excludeProductId)) {
+    query._id = { $ne: excludeProductId };
+  }
+  return await MasterProduct.findOne(query)
+    .select(SHOP_PRODUCT_POPULATE_SELECT)
+    .lean();
+};
+
+const sendBarcodeErrorOr500 = async (res, err, attemptedBarcode = "", excludeProductId = null) => {
+  if (err && err.code === 11000) {
+    const clean = String(attemptedBarcode || "").trim();
+    const conflict = clean ? await findBarcodeConflict(clean, excludeProductId).catch(() => null) : null;
+    return res.status(409).json({
+      error: conflict
+        ? `Barcode "${clean}" is already linked to "${conflict.name}"${conflict.qnty ? ` (${conflict.qnty})` : ""}.`
+        : `Barcode "${clean || "entered"}" is already linked to another product in the Master Catalog.`,
+      ...(conflict ? { existingProduct: conflict } : {}),
+    });
+  }
+  return res.status(500).json({ error: err?.message || "Database error" });
+};
 const SHOP_FEED_LEAN_PRODUCT_SELECT = 'name brand category subCategory mrp qnty emoji image isVeg itemGroupId';
 
 const shopLeanMenuCache = new Map(); // shopId -> { data, expiresAt, inFlight }
@@ -5827,6 +5899,15 @@ app.post("/shops/:shopId/barcode-link", requireShop, async (req, res) => {
       return res.status(400).json({ error: "Valid sellingPrice is required." });
     }
 
+    // Prevent duplicate barcode across MasterCatalog before linking
+    const conflict = await findBarcodeConflict(cleanBarcode, productId);
+    if (conflict) {
+      return res.status(409).json({
+        error: `Barcode "${cleanBarcode}" is already linked to "${conflict.name}"${conflict.qnty ? ` (${conflict.qnty})` : ""}.`,
+        existingProduct: conflict,
+      });
+    }
+
     // 1. Save barcode onto MasterProduct so future scans across the platform recognize it immediately
     const masterProd = await MasterProduct.findByIdAndUpdate(
       productId,
@@ -5871,7 +5952,7 @@ app.post("/shops/:shopId/barcode-link", requireShop, async (req, res) => {
     const updatedShop = await getPopulatedInventory(req.params.shopId); // ⚡ FIX #5 — slim response
     res.json({ shop: updatedShop, product: masterProd });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    return sendBarcodeErrorOr500(res, err, req.body?.barcode, req.body?.productId);
   }
 });
 
@@ -5925,6 +6006,17 @@ app.post("/shops/:shopId/add-variant", requireShop, async (req, res) => {
       qnty: { $regex: new RegExp(`^${escapeRegex(cleanQnty)}$`, 'i') }
     });
 
+    const cleanBarcode = barcode ? String(barcode).trim() : "";
+    if (cleanBarcode) {
+      const conflict = await findBarcodeConflict(cleanBarcode, variantProduct?._id);
+      if (conflict) {
+        return res.status(409).json({
+          error: `Barcode "${cleanBarcode}" is already linked to "${conflict.name}"${conflict.qnty ? ` (${conflict.qnty})` : ""}.`,
+          existingProduct: conflict,
+        });
+      }
+    }
+
     if (!variantProduct) {
       // Determine variant name
       let variantName = name ? String(name).trim() : "";
@@ -5957,14 +6049,14 @@ app.post("/shops/:shopId/add-variant", requireShop, async (req, res) => {
         itemGroupId: groupId,
         qnty: cleanQnty,
         mrp: mrpVal,
-        barcode: barcode ? String(barcode).trim() : "",
+        barcode: cleanBarcode,
         searchTags: Array.isArray(baseProduct.searchTags) ? [...baseProduct.searchTags] : []
       });
       await variantProduct.save();
       invalidateMasterCatalogCache();
     } else {
-      if (barcode && !variantProduct.barcode) {
-        variantProduct.barcode = String(barcode).trim();
+      if (cleanBarcode && !variantProduct.barcode) {
+        variantProduct.barcode = cleanBarcode;
         await variantProduct.save();
         invalidateMasterCatalogCache();
       }
@@ -6013,7 +6105,7 @@ app.post("/shops/:shopId/add-variant", requireShop, async (req, res) => {
     });
   } catch (err) {
     console.error("add-variant error:", err);
-    res.status(500).json({ error: err.message });
+    return sendBarcodeErrorOr500(res, err, req.body?.barcode);
   }
 });
 
@@ -6115,7 +6207,7 @@ const syncLegacyKhataOrdersForShop = async (shopId) => {
       const principal = round2(Number(order.khataAmount) > 0 ? order.khataAmount : order.totalAmount);
       const settledAmt = round2(Number(order.khataSettledAmount) || 0);
       const isAlreadyPaid = (order.paymentStatus === "Paid" && order.paymentMethod !== "KHATA" && order.khataRequest?.status !== "accepted") || (settledAmt >= principal && principal > 0);
-      
+
       if (isAlreadyPaid) {
         // Was already marked paid historically — mark synced and do NOT add to Khata credit
         await Order.updateOne({ _id: order._id }, { $set: { "khataSnapshot.synced": true } });
@@ -8339,11 +8431,11 @@ app.post("/admin/catalog-requests/:id/approve", requireAdmin, async (req, res) =
     if (!name) return res.status(400).json({ error: "Product name is required." });
     if (!Number.isFinite(mrpVal) || mrpVal <= 0) return res.status(400).json({ error: "Valid MRP is required." });
 
-    if (barcode && !body.allowDuplicateBarcode) {
-      const existing = await MasterProduct.findOne({ barcode }).select('name brand qnty mrp barcode').lean();
+    if (barcode) {
+      const existing = await findBarcodeConflict(barcode);
       if (existing) {
         return res.status(409).json({
-          error: `Barcode ${barcode} already belongs to "${existing.name}" in Master Catalog.`,
+          error: `Barcode "${barcode}" already belongs to "${existing.name}" in Master Catalog.`,
           existingProduct: existing,
         });
       }
@@ -8381,7 +8473,7 @@ app.post("/admin/catalog-requests/:id/approve", requireAdmin, async (req, res) =
 
     res.json({ success: true, request: reqDoc, product: created });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    return sendBarcodeErrorOr500(res, err, req.body?.barcode);
   }
 });
 
@@ -8439,13 +8531,23 @@ app.post("/master-products", async (req, res, next) => {
     }
     const body = pickFields(req.body || {}, MASTER_PRODUCT_WRITABLE);
     if (body.mrp !== undefined) body.mrp = Number(body.mrp);
+    body.barcode = body.barcode !== undefined ? String(body.barcode).trim() : "";
     const tags = normaliseSearchTags(req.body?.searchTags);
     if (tags !== undefined) body.searchTags = tags;
+    if (body.barcode) {
+      const conflict = await findBarcodeConflict(body.barcode);
+      if (conflict) {
+        return res.status(409).json({
+          error: `Barcode "${body.barcode}" is already linked to "${conflict.name}"${conflict.qnty ? ` (${conflict.qnty})` : ""}.`,
+          existingProduct: conflict,
+        });
+      }
+    }
     const p = new MasterProduct(body);
     await p.save();
     invalidateMasterCatalogCache();
     res.json(p);
-  } catch (err) { res.status(500).json({ error: err.message }); }
+  } catch (err) { return sendBarcodeErrorOr500(res, err, req.body?.barcode); }
 });
 
 // ⚖️ Admin / Shop Add Variant to MasterProduct
@@ -8511,6 +8613,17 @@ app.post("/master-products/add-variant", async (req, res, next) => {
       });
     }
 
+    const cleanBarcode = barcode ? String(barcode).trim() : "";
+    if (cleanBarcode) {
+      const conflict = await findBarcodeConflict(cleanBarcode);
+      if (conflict) {
+        return res.status(409).json({
+          error: `Barcode "${cleanBarcode}" is already linked to "${conflict.name}"${conflict.qnty ? ` (${conflict.qnty})` : ""}.`,
+          existingProduct: conflict,
+        });
+      }
+    }
+
     // Determine variant name
     let variantName = name ? String(name).trim() : "";
     if (!variantName) {
@@ -8544,7 +8657,7 @@ app.post("/master-products/add-variant", async (req, res, next) => {
       itemGroupId: groupId,
       qnty: cleanQnty,
       mrp: mrpVal,
-      barcode: barcode ? String(barcode).trim() : "",
+      barcode: cleanBarcode,
       searchTags: Array.isArray(baseProduct.searchTags) ? [...baseProduct.searchTags] : [],
       relatedProducts: Array.isArray(baseProduct.relatedProducts) ? [...baseProduct.relatedProducts] : [],
       substitutes: Array.isArray(baseProduct.substitutes) ? [...baseProduct.substitutes] : []
@@ -8559,7 +8672,7 @@ app.post("/master-products/add-variant", async (req, res, next) => {
     });
   } catch (err) {
     console.error("master-products/add-variant error:", err);
-    res.status(500).json({ error: err.message });
+    return sendBarcodeErrorOr500(res, err, req.body?.barcode);
   }
 });
 
@@ -8729,13 +8842,25 @@ app.patch("/master-products/:id", requireAdmin, async (req, res) => {
   try {
     const updateData = pickFields(req.body || {}, MASTER_PRODUCT_WRITABLE);
     if (updateData.mrp !== undefined) updateData.mrp = Number(updateData.mrp);
+    if (updateData.barcode !== undefined) {
+      updateData.barcode = String(updateData.barcode || "").trim();
+      if (updateData.barcode) {
+        const conflict = await findBarcodeConflict(updateData.barcode, req.params.id);
+        if (conflict) {
+          return res.status(409).json({
+            error: `Barcode "${updateData.barcode}" is already linked to "${conflict.name}"${conflict.qnty ? ` (${conflict.qnty})` : ""}.`,
+            existingProduct: conflict,
+          });
+        }
+      }
+    }
     const tags = normaliseSearchTags(req.body?.searchTags);
     if (tags !== undefined) updateData.searchTags = tags;
     const updatedProduct = await MasterProduct.findByIdAndUpdate(req.params.id, updateData, { new: true });
     invalidateMasterCatalogCache();
     res.json(updatedProduct);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    return sendBarcodeErrorOr500(res, err, req.body?.barcode, req.params.id);
   }
 });
 
@@ -8745,14 +8870,29 @@ app.post("/master-products/bulk-upload", requireAdmin, memoryUpload.single('file
     if (!req.file) return res.status(400).json({ error: 'No CSV file was uploaded.' });
     const jsonArray = await csv().fromString(req.file.buffer.toString('utf8'));
 
+    const existingDocs = await MasterProduct.find({ barcode: { $type: 'string', $gt: '' } })
+      .select('barcode')
+      .lean();
+    const seenBarcodes = new Set(existingDocs.map(d => String(d.barcode).trim()).filter(Boolean));
+
     const formattedProducts = [];
     let skippedCount = 0;
+    let duplicateBarcodeCount = 0;
 
     jsonArray.forEach((row) => {
       // THE QC GATEKEEPER: Reject if missing critical data
       if (!row.name || !row.mrp || (!row.image && !row.emoji)) {
         skippedCount++;
         return; // Skip this product
+      }
+
+      const cleanBarcode = row.barcode ? String(row.barcode).trim() : "";
+      if (cleanBarcode) {
+        if (seenBarcodes.has(cleanBarcode)) {
+          duplicateBarcodeCount++;
+          return; // Skip duplicate barcode safely
+        }
+        seenBarcodes.add(cleanBarcode);
       }
 
       formattedProducts.push({
@@ -8763,6 +8903,7 @@ app.post("/master-products/bulk-upload", requireAdmin, memoryUpload.single('file
         qnty: row.qnty || "1 unit",
         emoji: row.emoji || "",
         image: row.image || "",
+        barcode: cleanBarcode,
         searchTags: row.searchTags ? row.searchTags.split(',').map(tag => tag.trim()) : [],
         itemGroupId: row.itemGroupId || "",
         isVeg: String(row.isVeg).toLowerCase() === 'true',
@@ -8783,12 +8924,16 @@ app.post("/master-products/bulk-upload", requireAdmin, memoryUpload.single('file
       invalidateMasterCatalogCache();
     }
 
+    const skipParts = [];
+    if (skippedCount > 0) skipParts.push(`${skippedCount} missing required data`);
+    if (duplicateBarcodeCount > 0) skipParts.push(`${duplicateBarcodeCount} duplicate barcodes`);
+
     res.status(200).json({
       message: `Success! Added ${formattedProducts.length} products to the catalog.`,
-      skipped: skippedCount > 0 ? `Skipped ${skippedCount} items due to missing data.` : "All items passed QC."
+      skipped: skipParts.length > 0 ? `Skipped ${skipParts.join(' & ')}.` : "All items passed QC."
     });
   } catch (error) {
-    res.status(500).json({ error: 'Failed to upload products.' });
+    return sendBarcodeErrorOr500(res, error);
   }
 });
 
