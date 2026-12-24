@@ -1126,13 +1126,16 @@ const getIstDayBounds = (date = new Date()) => {
   };
 };
 
+// Safe sibling-field projection so MongoDB never sees a parent/child path collision with select:false subfields.
+const RIDER_SUBDOC_FIELDS = 'deliveryPartners._id deliveryPartners.name deliveryPartners.phone deliveryPartners.vehicle deliveryPartners.isActive deliveryPartners.createdAt';
+
 // Delivery Rider auth: resolves bearer token against Shop.deliveryPartners[].sessionTokens
 const requireRider = async (req, res, next) => {
   try {
     const token = extractBearer(req);
     if (!token) return res.status(401).json({ error: "Missing rider session token" });
     const shop = await Shop.findOne({ "deliveryPartners.sessionTokens.token": token })
-      .select('-inventory -combos -sessionTokens -password +deliveryPartners.sessionTokens')
+      .select(`name phone fullAddress pincode location canUseDeliveryStaff deliveryEnabledByAdmin deliveryActive ${RIDER_SUBDOC_FIELDS} +deliveryPartners.sessionTokens`)
       .lean();
     if (!shop) return res.status(401).json({ error: "Invalid or expired rider session" });
     const rider = (shop.deliveryPartners || []).find(p =>
@@ -3515,7 +3518,8 @@ app.patch("/shops/:shopId/riders/:riderId", requireShop, async (req, res) => {
       return res.status(400).json({ error: "Invalid rider id" });
     }
 
-    const shop = await Shop.findById(req.params.shopId).select('deliveryPartners +deliveryPartners.pinHash +deliveryPartners.sessionTokens');
+    const shop = await Shop.findById(req.params.shopId)
+      .select(`${RIDER_SUBDOC_FIELDS} +deliveryPartners.pinHash +deliveryPartners.sessionTokens`);
     if (!shop) return res.status(404).json({ error: "Shop not found" });
 
     const rider = shop.deliveryPartners.id(req.params.riderId);
@@ -3726,7 +3730,7 @@ app.post("/rider-login", async (req, res) => {
     }
 
     const candidateShops = await Shop.find(query)
-      .select('name phone fullAddress pincode location canUseDeliveryStaff deliveryEnabledByAdmin deliveryActive deliveryPartners +deliveryPartners.pinHash')
+      .select(`name phone fullAddress pincode location canUseDeliveryStaff deliveryEnabledByAdmin deliveryActive ${RIDER_SUBDOC_FIELDS} +deliveryPartners.pinHash`)
       .lean();
 
     const pinMatches = [];
