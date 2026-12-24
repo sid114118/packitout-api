@@ -290,6 +290,7 @@ const shopSchema = new mongoose.Schema({
   canUseCombos: { type: Boolean, default: true },
   canRequestCatalogItems: { type: Boolean, default: true },
   canEditMrp: { type: Boolean, default: true },
+  canUseDeliveryStaff: { type: Boolean, default: false },
   coinsRedeemEnabled: { type: Boolean, default: true },
   coinsEarnEnabled: { type: Boolean, default: true },
   deliveryEnabledByAdmin: { type: Boolean, default: false },
@@ -319,6 +320,22 @@ const shopSchema = new mongoose.Schema({
     default: [],
     select: false, // never include in default queries — never want this in client payloads
   },
+  deliveryPartners: {
+    type: [{
+      name: { type: String, required: true, trim: true },
+      phone: { type: String, required: true, trim: true },
+      pinHash: { type: String, required: true, select: false },
+      vehicle: { type: String, default: 'Bike', trim: true },
+      isActive: { type: Boolean, default: true },
+      createdAt: { type: Date, default: Date.now },
+      sessionTokens: {
+        type: [{ token: { type: String, index: true }, createdAt: { type: Date, default: Date.now }, _id: false }],
+        default: [],
+        select: false,
+      },
+    }],
+    default: [],
+  },
   combos: [{
     name: String,
     emoji: { type: String, default: '🎁' },
@@ -330,6 +347,8 @@ const shopSchema = new mongoose.Schema({
 shopSchema.index({ pincode: 1 });
 shopSchema.index({ serviceablePincodes: 1 });
 shopSchema.index({ "sessionTokens.token": 1 });
+shopSchema.index({ "deliveryPartners.phone": 1 });
+shopSchema.index({ "deliveryPartners.sessionTokens.token": 1 });
 // 2dsphere index on the GeoJSON `location` so geo queries are fast. Shops set
 // this once via "Use my current location" in the dashboard; without it they
 // just don't get a distance shown in the customer's Nearby grid.
@@ -483,6 +502,7 @@ const addressSchema = new mongoose.Schema({
   line2: { type: String, default: '' },
   landmark: { type: String, default: '' },
   pincode: { type: String, default: '' },
+  phone: { type: String, default: '' },
   latitude: { type: Number, default: null },
   longitude: { type: Number, default: null },
   accuracy: { type: Number, default: null },
@@ -583,11 +603,19 @@ const orderSchema = new mongoose.Schema({
     line2: { type: String, default: '' },
     landmark: { type: String, default: '' },
     pincode: { type: String, default: '' },
+    phone: { type: String, default: '' },
     latitude: { type: Number, default: null },
     longitude: { type: Number, default: null },
   },
   deliveryFee: { type: Number, default: 0 },
   deliveryOtp: { type: String, default: '' },
+  assignedRiderId: { type: mongoose.Schema.Types.ObjectId, default: null },
+  assignedRiderName: { type: String, default: '' },
+  assignedRiderPhone: { type: String, default: '' },
+  assignedAt: { type: Date, default: null },
+  deliveredAt: { type: Date, default: null },
+  codSettledWithShop: { type: Boolean, default: false },
+  codSettledAt: { type: Date, default: null },
   khataRequest: {
     status: { type: String, enum: ['none', 'pending', 'accepted', 'declined', 'cancelled'], default: 'none' },
     amount: { type: Number, default: 0 },
@@ -639,6 +667,7 @@ const orderSchema = new mongoose.Schema({
 orderSchema.index({ userId: 1, createdAt: -1 });
 orderSchema.index({ shopId: 1, paymentMethod: 1, createdAt: 1 });
 orderSchema.index({ shopId: 1, createdAt: -1 });
+orderSchema.index({ assignedRiderId: 1, createdAt: -1 });
 const Order = mongoose.model("Order", orderSchema);
 
 // 📒 STORE KHATA (UDHAAR / CREDIT LEDGER) SCHEMAS
@@ -1073,6 +1102,55 @@ const requireUser = async (req, res, next) => {
   } catch (err) { res.status(500).json({ error: err.message }); }
 };
 
+// Strip private auth fields from embedded rider objects before returning JSON.
+const sanitizeRider = (partner) => {
+  if (!partner) return null;
+  return {
+    _id: partner._id,
+    name: partner.name,
+    phone: partner.phone,
+    vehicle: partner.vehicle || 'Bike',
+    isActive: partner.isActive !== false,
+    createdAt: partner.createdAt,
+  };
+};
+
+// IST (UTC+5:30) midnight boundary so "Today" cash & delivery counts match local Indian business day.
+const getIstDayBounds = (date = new Date()) => {
+  const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
+  const istNow = new Date(date.getTime() + IST_OFFSET_MS);
+  const startUtcMs = Date.UTC(istNow.getUTCFullYear(), istNow.getUTCMonth(), istNow.getUTCDate()) - IST_OFFSET_MS;
+  return {
+    start: new Date(startUtcMs),
+    end: new Date(startUtcMs + 24 * 60 * 60 * 1000),
+  };
+};
+
+// Delivery Rider auth: resolves bearer token against Shop.deliveryPartners[].sessionTokens
+const requireRider = async (req, res, next) => {
+  try {
+    const token = extractBearer(req);
+    if (!token) return res.status(401).json({ error: "Missing rider session token" });
+    const shop = await Shop.findOne({ "deliveryPartners.sessionTokens.token": token })
+      .select('-inventory -combos -sessionTokens -password +deliveryPartners.sessionTokens')
+      .lean();
+    if (!shop) return res.status(401).json({ error: "Invalid or expired rider session" });
+    const rider = (shop.deliveryPartners || []).find(p =>
+      Array.isArray(p.sessionTokens) && p.sessionTokens.some(st => st.token === token)
+    );
+    if (!rider) return res.status(401).json({ error: "Invalid or expired rider session" });
+    if (rider.isActive === false) {
+      return res.status(403).json({ error: "Your rider account has been paused by the shop." });
+    }
+    if (!shop.canUseDeliveryStaff) {
+      return res.status(403).json({ error: "Delivery Staff access is not enabled for this shop by Admin." });
+    }
+    req.shop = shop;
+    req.rider = sanitizeRider(rider);
+    next();
+  } catch (err) { res.status(500).json({ error: err.message }); }
+};
+
 // 🔐 Dual-role guard for Order Chat & Quick Replacement.
 // Verifies bearer token against either User or Shop, ensures the caller is
 // genuinely either the customer who placed the order or the shop that received it.
@@ -1400,6 +1478,77 @@ const notifyUserSSE = (userId, event) => {
   }
 };
 systemEvents.on('notify_user', notifyUserSSE);
+
+// ==========================================
+// 🛵 SERVER-SENT EVENTS (SSE) FOR RIDERS
+// ==========================================
+const riderSSEClients = new Map();
+
+setInterval(() => {
+  riderSSEClients.forEach((clients, riderId) => {
+    for (const res of clients) {
+      try {
+        res.write(': heartbeat\n\n');
+      } catch {
+        clients.delete(res);
+      }
+    }
+    if (clients.size === 0) riderSSEClients.delete(riderId);
+  });
+}, 20000);
+
+const notifyRiderSSE = (riderId, event) => {
+  const rid = String(riderId);
+  const clients = riderSSEClients.get(rid);
+  if (clients) {
+    for (const res of clients) {
+      try {
+        res.write(`event: ${event}\ndata: {}\n\n`);
+      } catch {
+        clients.delete(res);
+      }
+    }
+    if (clients.size === 0) riderSSEClients.delete(rid);
+  }
+};
+
+app.get("/rider-events/:riderId", async (req, res) => {
+  try {
+    const token = req.query.token;
+    if (!token) return res.status(401).json({ error: "Missing token" });
+    const shop = await Shop.findOne({ "deliveryPartners.sessionTokens.token": token })
+      .select('deliveryPartners._id +deliveryPartners.sessionTokens')
+      .lean();
+    const rider = shop && (shop.deliveryPartners || []).find(p =>
+      p._id.toString() === req.params.riderId &&
+      Array.isArray(p.sessionTokens) &&
+      p.sessionTokens.some(st => st.token === token)
+    );
+    if (!rider) return res.status(403).json({ error: "Invalid rider session" });
+
+    res.setHeader("Content-Type", "text/event-stream");
+    res.setHeader("Cache-Control", "no-cache");
+    res.setHeader("Connection", "keep-alive");
+    res.setHeader("X-Accel-Buffering", "no");
+    res.flushHeaders();
+
+    const riderId = String(req.params.riderId);
+    if (!riderSSEClients.has(riderId)) riderSSEClients.set(riderId, new Set());
+    riderSSEClients.get(riderId).add(res);
+
+    const cleanup = () => {
+      const clients = riderSSEClients.get(riderId);
+      if (clients) {
+        clients.delete(res);
+        if (clients.size === 0) riderSSEClients.delete(riderId);
+      }
+    };
+    req.on("close", cleanup);
+    res.on("error", cleanup);
+  } catch (err) {
+    res.status(500).end();
+  }
+});
 
 app.get("/user-events/:userId", async (req, res) => {
   try {
@@ -2117,6 +2266,25 @@ app.post("/parchis/:id/accept-bill", requireUser, async (req, res) => {
       return res.status(400).json({ error: "Invalid shop reference on parchi." });
     }
 
+    const isDelivery = String(req.body?.fulfillmentType || '').toUpperCase() === 'DELIVERY';
+    let safeDeliveryFee = 0;
+    let deliveryOtp = '';
+    let sanitizedDeliveryAddress = undefined;
+
+    if (isDelivery) {
+      const shop = await Shop.findById(parchi.shopId)
+        .select('pincode serviceablePincodes location deliveryEnabledByAdmin deliveryActive deliveryMinOrder deliveryFee deliveryMaxDistanceKm')
+        .lean();
+      if (!shop) return res.status(404).json({ error: "Shop not found." });
+      const check = validateDeliveryOrder(shop, Number(bill.totalAmount || 0), req.body?.deliveryAddress);
+      if (!check.ok) {
+        return res.status(400).json({ error: check.error });
+      }
+      safeDeliveryFee = check.deliveryFee;
+      deliveryOtp = String(Math.floor(1000 + Math.random() * 9000));
+      sanitizedDeliveryAddress = check.sanitizedAddress;
+    }
+
     // Atomic state transition so two concurrent accepts don't both create
     // an order. The losing call sees modifiedCount=0 and bails.
     const claim = await Parchi.updateOne(
@@ -2136,11 +2304,16 @@ app.post("/parchis/:id/accept-bill", requireUser, async (req, res) => {
       image: it.image,
       emoji: it.emoji,
     }));
+    const finalTotal = Math.max(0, Number((Number(bill.totalAmount || 0) + safeDeliveryFee).toFixed(2)));
     const order = await Order.create({
       userId: req.user._id,
       shopId: parchi.shopId,
       items: orderItems,
-      totalAmount: bill.totalAmount,
+      totalAmount: finalTotal,
+      deliveryFee: safeDeliveryFee,
+      fulfillmentType: isDelivery ? 'DELIVERY' : 'PICKUP',
+      deliveryAddress: isDelivery ? sanitizedDeliveryAddress : undefined,
+      deliveryOtp,
       paymentMethod: method === 'UPI' ? 'UPI' : 'POP',
       // UPI starts as 'PendingVerification' — the shop confirms receipt via
       // POST /orders/:id/mark-paid once the money lands in their UPI app.
@@ -2188,8 +2361,16 @@ app.get("/parchis/user/:userId/all", requireUser, async (req, res) => {
     }
     const list = await Parchi.find({ userId: req.params.userId })
       .sort({ createdAt: -1 })
-      .limit(50);
-    res.json(list);
+      .limit(50)
+      .lean();
+    const shopIds = [...new Set(list.map(p => String(p.shopId || '')).filter(id => mongoose.Types.ObjectId.isValid(id)))];
+    const shops = shopIds.length > 0
+      ? await Shop.find({ _id: { $in: shopIds } })
+          .select('name pincode serviceablePincodes location deliveryEnabledByAdmin deliveryActive deliveryMinOrder deliveryFee deliveryMaxDistanceKm deliveryEstimatedMins')
+          .lean()
+      : [];
+    const shopMap = new Map(shops.map(s => [String(s._id), s]));
+    res.json(list.map(p => ({ ...p, shopDelivery: shopMap.get(String(p.shopId || '')) || null })));
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
@@ -2546,6 +2727,82 @@ const computeTrustedTotal = async (shopId, items, coinsUsed) => {
   return { itemTotal, coinDiscount, finalAmount, trustedItems, coinsUsed: actualCoinsUsed, shop };
 };
 
+// Haversine distance in kilometres between two [lng, lat] pairs.
+const haversineKm = (lng1, lat1, lng2, lat2) => {
+  const R = 6371; // earth radius, km
+  const toRad = (d) => (d * Math.PI) / 180;
+  const dLat = toRad(lat2 - lat1);
+  const dLng = toRad(lng2 - lng1);
+  const a = Math.sin(dLat / 2) ** 2
+    + Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(a));
+};
+
+// Shared delivery validator for both Cart checkout (/orders) and Parchi bills (/parchis/:id/accept-bill).
+const validateDeliveryOrder = (shop, itemTotal, rawDeliveryAddress) => {
+  if (!shop?.deliveryEnabledByAdmin || !shop?.deliveryActive) {
+    return { ok: false, error: "Home delivery is currently not available for this shop." };
+  }
+  const minOrder = Number(shop.deliveryMinOrder) || 0;
+  if (minOrder > 0 && Number(itemTotal || 0) < minOrder) {
+    return { ok: false, error: `Minimum order for home delivery is ₹${minOrder}.` };
+  }
+  const rawAddr = rawDeliveryAddress && typeof rawDeliveryAddress === 'object' ? rawDeliveryAddress : {};
+  const cleanLine1 = String(rawAddr.line1 || '').trim();
+  if (!cleanLine1) {
+    return { ok: false, error: "Please enter your delivery address." };
+  }
+  const addrLat = Number(rawAddr.latitude);
+  const addrLng = Number(rawAddr.longitude);
+  const hasAddrCoords =
+    rawAddr.latitude !== null && rawAddr.latitude !== undefined && rawAddr.latitude !== '' &&
+    rawAddr.longitude !== null && rawAddr.longitude !== undefined && rawAddr.longitude !== '' &&
+    Number.isFinite(addrLat) && Number.isFinite(addrLng) &&
+    Math.abs(addrLat) <= 90 && Math.abs(addrLng) <= 180 &&
+    !(addrLat === 0 && addrLng === 0);
+  if (!hasAddrCoords) {
+    return { ok: false, error: "Please detect GPS or pin your location on the map for home delivery." };
+  }
+
+  const shopCoords = Array.isArray(shop.location?.coordinates) ? shop.location.coordinates : null;
+  const hasShopCoords = Boolean(
+    shopCoords && shopCoords.length === 2 &&
+    Number.isFinite(shopCoords[0]) && Number.isFinite(shopCoords[1])
+  );
+  const maxKm = Number(shop.deliveryMaxDistanceKm) || 3;
+  if (hasShopCoords) {
+    const distKm = haversineKm(shopCoords[0], shopCoords[1], addrLng, addrLat);
+    if (distKm > maxKm) {
+      return {
+        ok: false,
+        error: `Your address is ${distKm.toFixed(1)} km away. This shop delivers within ${maxKm} km only.`
+      };
+    }
+  } else {
+    const addrPin = String(rawAddr.pincode || '').trim();
+    const shopPin = String(shop.pincode || '').trim();
+    const serviceable = Array.isArray(shop.serviceablePincodes) ? shop.serviceablePincodes.map(p => String(p).trim()) : [];
+    if (addrPin && shopPin && addrPin !== shopPin && !serviceable.includes(addrPin)) {
+      return { ok: false, error: `Delivery is not available for pincode ${addrPin}.` };
+    }
+  }
+
+  return {
+    ok: true,
+    deliveryFee: Number(shop.deliveryFee) || 0,
+    sanitizedAddress: {
+      label: String(rawAddr.label || 'Home').slice(0, 40),
+      line1: cleanLine1.slice(0, 200),
+      line2: String(rawAddr.line2 || '').trim().slice(0, 200),
+      landmark: String(rawAddr.landmark || '').trim().slice(0, 200),
+      pincode: String(rawAddr.pincode || '').trim().slice(0, 12),
+      phone: String(rawAddr.phone || '').replace(/\D/g, '').slice(-10),
+      latitude: addrLat,
+      longitude: addrLng,
+    },
+  };
+};
+
 // --- ORDER ROUTES ---
 // Fields the client is allowed to set on a new order. status / paymentStatus /
 // totalAmount are computed server-side — the old behaviour spread req.body
@@ -2597,7 +2854,7 @@ app.post("/orders", requireUser, async (req, res) => {
 
     // Recompute price + items from the shop's actual inventory (0ms if cached in memory).
     // Frontend prices/totals are NEVER trusted — we always recompute server-side.
-    const { finalAmount, trustedItems, coinsUsed: actualCoinsUsed, shop } =
+    const { itemTotal, finalAmount, trustedItems, coinsUsed: actualCoinsUsed, shop } =
       await computeTrustedTotal(body.shopId, body.items, req.body.coinsUsed);
 
     if (!shop) {
@@ -2613,6 +2870,22 @@ app.post("/orders", requireUser, async (req, res) => {
       if (!shop.upiId || !String(shop.upiId).includes('@')) {
         return res.status(400).json({ error: "This shop has not set a UPI ID — please choose Pay on Pickup instead." });
       }
+    }
+
+    // Validate Home Delivery eligibility, minimum order, required GPS/map pin,
+    // and delivery radius BEFORE deducting coins so a failed check never debits coins.
+    const isDelivery = body.fulfillmentType === 'DELIVERY';
+    let safeDeliveryFee = 0;
+    let deliveryOtp = '';
+    let sanitizedDeliveryAddress = undefined;
+    if (isDelivery) {
+      const check = validateDeliveryOrder(shop, itemTotal, body.deliveryAddress);
+      if (!check.ok) {
+        return res.status(400).json({ error: check.error });
+      }
+      sanitizedDeliveryAddress = check.sanitizedAddress;
+      safeDeliveryFee = check.deliveryFee;
+      deliveryOtp = String(Math.floor(1000 + Math.random() * 9000));
     }
 
     if (actualCoinsUsed > 0) {
@@ -2632,16 +2905,6 @@ app.post("/orders", requireUser, async (req, res) => {
     const initialPaymentStatus = method === 'UPI' ? 'PendingVerification' : 'Unpaid';
     const initialStatus = "Pending"; // server-controlled — never trust client
 
-    const isDelivery = body.fulfillmentType === 'DELIVERY';
-    let safeDeliveryFee = 0;
-    let deliveryOtp = '';
-    if (isDelivery) {
-      if (!shop.deliveryEnabledByAdmin || !shop.deliveryActive) {
-        return res.status(400).json({ error: "Home delivery is currently not available for this shop." });
-      }
-      safeDeliveryFee = Number(shop.deliveryFee) || 0;
-      deliveryOtp = String(Math.floor(1000 + Math.random() * 9000));
-    }
     const finalOrderAmount = Math.max(0, Number((finalAmount + safeDeliveryFee).toFixed(2)));
 
     const o = new Order({
@@ -2651,7 +2914,7 @@ app.post("/orders", requireUser, async (req, res) => {
       totalAmount: finalOrderAmount,
       deliveryFee: safeDeliveryFee,
       fulfillmentType: isDelivery ? 'DELIVERY' : 'PICKUP',
-      deliveryAddress: isDelivery ? (body.deliveryAddress || {}) : undefined,
+      deliveryAddress: isDelivery ? sanitizedDeliveryAddress : undefined,
       deliveryOtp,
       coinsUsed: actualCoinsUsed,
       status: initialStatus,
@@ -2865,12 +3128,104 @@ const isValidOrderTransition = (from, to) => {
   return allowed.includes(to);
 };
 
+// Shared customer notification + SSE fanout when an order status moves forward.
+const notifyOrderStatusChange = async (order, nextStatus) => {
+  if (order.userId && mongoose.Types.ObjectId.isValid(order.userId)) {
+    try {
+      const shortId = order._id.toString().slice(-5).toUpperCase();
+      const { type, title, message } = orderNotificationFor(nextStatus, shortId);
+      await Notification.create({
+        userId: order.userId,
+        orderId: order._id,
+        type,
+        title,
+        message,
+      });
+      await sendPushNotification(order.userId, title, message);
+    } catch (notifErr) {
+      console.log("Notification skipped:", notifErr.message);
+    }
+  }
+  notifyUserSSE(String(order.userId), 'refresh_orders');
+  notifyShopSSE(String(order.shopId), 'refresh_orders');
+  if (order.assignedRiderId) {
+    notifyRiderSSE(String(order.assignedRiderId), 'refresh_orders');
+  }
+};
+
+// Shared OTP handover completion used by both Shopkeeper and Rider delivery routes.
+const completeDeliveryOrderWithOtp = async (order, enteredOtp) => {
+  if (!order) {
+    const err = new Error("Order not found");
+    err.status = 404;
+    throw err;
+  }
+  if (order.status?.includes('✅') || order.status?.includes('❌')) {
+    const err = new Error("Order is already closed.");
+    err.status = 400;
+    throw err;
+  }
+  if (order.fulfillmentType !== 'DELIVERY' || !order.deliveryOtp) {
+    const err = new Error("This order does not use delivery OTP handover.");
+    err.status = 400;
+    throw err;
+  }
+  const cleanOtp = String(enteredOtp || '').trim();
+  if (!cleanOtp) {
+    const err = new Error("Please enter the 4-digit Delivery OTP.");
+    err.status = 400;
+    throw err;
+  }
+  if (String(order.deliveryOtp || '').trim() !== cleanOtp) {
+    const err = new Error("Incorrect Delivery OTP! Please ask the customer for the correct 4-digit code.");
+    err.status = 400;
+    throw err;
+  }
+
+  const nextStatus = "Delivered ✅";
+  if (!order.coinsAwarded) {
+    const safeAmount = Number(order.totalAmount) || 0;
+    const [coinConfig, orderShop] = await Promise.all([
+      getCoinConfig(),
+      Shop.findById(order.shopId).select('coinsEarnEnabled').lean()
+    ]);
+    const earnedCoins = computeOnlineEarnedCoins(safeAmount, coinConfig, orderShop);
+    const claim = await Order.updateOne(
+      { _id: order._id, coinsAwarded: { $ne: true } },
+      { $set: { coinsAwarded: true, coinsEarned: earnedCoins } }
+    );
+    if (claim.modifiedCount === 1) {
+      order.coinsAwarded = true;
+      order.coinsEarned = earnedCoins;
+      if (earnedCoins > 0 && order.userId && mongoose.Types.ObjectId.isValid(order.userId)) {
+        await User.findByIdAndUpdate(order.userId, { $inc: { coins: earnedCoins } });
+      }
+    }
+  }
+
+  // In cash on delivery / POP, handover marks the order Paid
+  if (order.paymentMethod === 'POP' && order.paymentStatus !== 'Paid') {
+    order.paymentStatus = 'Paid';
+  }
+
+  const now = new Date();
+  order.statusHistory = [...(order.statusHistory || []), { status: nextStatus, at: now }];
+  order.status = nextStatus;
+  order.deliveredAt = now;
+  await order.save();
+  await notifyOrderStatusChange(order, nextStatus);
+  return order;
+};
+
 app.patch("/orders/:id", requireShop, async (req, res) => {
   try {
     const order = await Order.findById(req.params.id);
     if (!order) return res.status(404).json({ error: "Order not found" });
     if (order.shopId.toString() !== req.shop._id.toString()) {
       return res.status(403).json({ error: "Not your order" });
+    }
+    if (order.status?.includes('✅') || order.status?.includes('❌')) {
+      return res.status(400).json({ error: "Order is already closed." });
     }
     const nextStatus = req.body?.status;
     if (!nextStatus) return res.status(400).json({ error: "status required" });
@@ -2880,6 +3235,17 @@ app.patch("/orders/:id", requireShop, async (req, res) => {
     if (!isValidOrderTransition(order.status, nextStatus)) {
       return res.status(400).json({
         error: `Cannot move order from "${order.status}" to "${nextStatus}".`,
+      });
+    }
+    if (order.fulfillmentType === 'DELIVERY') {
+      if (nextStatus === 'Delivered ✅' || nextStatus === 'Picked Up ✅') {
+        return res.status(400).json({
+          error: "Delivery orders must be completed by verifying the customer's 4-digit Delivery OTP.",
+        });
+      }
+    } else if (nextStatus === 'Out for Delivery 🛵') {
+      return res.status(400).json({
+        error: "Cannot mark a Store Pickup order as Out for Delivery.",
       });
     }
 
@@ -2916,30 +3282,37 @@ app.patch("/orders/:id", requireShop, async (req, res) => {
       order.paymentStatus = 'Paid';
     }
 
+    // Optional rider assignment when dispatching or updating a delivery order.
+    if (order.fulfillmentType === 'DELIVERY' && req.shop.canUseDeliveryStaff) {
+      const reqRiderId = req.body?.assignedRiderId;
+      if (reqRiderId) {
+        const rider = (req.shop.deliveryPartners || []).find(
+          p => p._id.toString() === String(reqRiderId) && p.isActive !== false
+        );
+        if (!rider) {
+          return res.status(400).json({ error: "Selected delivery boy is not active or not found." });
+        }
+        order.assignedRiderId = rider._id;
+        order.assignedRiderName = rider.name;
+        order.assignedRiderPhone = rider.phone;
+        order.assignedAt = new Date();
+      } else if (nextStatus === 'Out for Delivery 🛵' && !order.assignedRiderId) {
+        const activeRiders = (req.shop.deliveryPartners || []).filter(p => p.isActive !== false);
+        if (activeRiders.length === 1) {
+          order.assignedRiderId = activeRiders[0]._id;
+          order.assignedRiderName = activeRiders[0].name;
+          order.assignedRiderPhone = activeRiders[0].phone;
+          order.assignedAt = new Date();
+        }
+      }
+    }
+
     if (nextStatus !== order.status) {
       order.statusHistory = [...(order.statusHistory || []), { status: nextStatus, at: new Date() }];
     }
     order.status = nextStatus;
     await order.save();
-
-    if (order.userId && mongoose.Types.ObjectId.isValid(order.userId)) {
-      try {
-        const shortId = order._id.toString().slice(-5).toUpperCase();
-        const { type, title, message } = orderNotificationFor(nextStatus, shortId);
-        await Notification.create({
-          userId: order.userId,
-          orderId: order._id,
-          type,
-          title,
-          message,
-        });
-        await sendPushNotification(order.userId, title, message);
-      } catch (notifErr) {
-        console.log("Notification skipped:", notifErr.message);
-      }
-    }
-
-    notifyUserSSE(String(order.userId), 'refresh_orders');
+    await notifyOrderStatusChange(order, nextStatus);
     res.json(order);
   } catch (err) {
     console.error("Backend Status Update Error:", err);
@@ -2955,65 +3328,722 @@ app.post("/orders/:id/verify-delivery-otp", requireShop, async (req, res) => {
     if (order.shopId.toString() !== req.shop._id.toString()) {
       return res.status(403).json({ error: "Not your order" });
     }
-    const enteredOtp = String(req.body?.otp || '').trim();
-    if (!enteredOtp) {
-      return res.status(400).json({ error: "Please enter the 4-digit Delivery OTP." });
+    const updated = await completeDeliveryOrderWithOtp(order, req.body?.otp);
+    res.json({ success: true, order: updated });
+  } catch (err) {
+    if (err.status) return res.status(err.status).json({ error: err.message });
+    console.error("Backend Verify Delivery OTP Error:", err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ==========================================
+// 🛵 DELIVERY STAFF (SHOP, RIDER & ADMIN PORTALS)
+// ==========================================
+
+const stripRiderSensitiveOrderFields = (orderDoc) => {
+  if (!orderDoc) return orderDoc;
+  const obj = typeof orderDoc.toObject === 'function' ? orderDoc.toObject() : { ...orderDoc };
+  obj.hasDeliveryOtp = Boolean(obj.deliveryOtp);
+  delete obj.deliveryOtp;
+  return obj;
+};
+
+const getEffectiveDeliveryDate = (order) => {
+  if (order.deliveredAt) return new Date(order.deliveredAt);
+  const hist = Array.isArray(order.statusHistory)
+    ? [...order.statusHistory].reverse().find(h => h.status === 'Delivered ✅')
+    : null;
+  if (hist?.at) return new Date(hist.at);
+  return new Date(order.createdAt || Date.now());
+};
+
+// Shared aggregator so Shop, Rider, and Admin views always compute identical delivery & COD stats.
+const computeRiderStatsMap = (orders) => {
+  const { start: istStart, end: istEnd } = getIstDayBounds();
+  const map = new Map();
+  const ensure = (rid) => {
+    const key = String(rid);
+    if (!map.has(key)) {
+      map.set(key, {
+        activeCount: 0,
+        deliveredTodayCount: 0,
+        totalDeliveredCount: 0,
+        codTodayAmount: 0,
+        codTodayCount: 0,
+        codUnsettledAmount: 0,
+        codUnsettledCount: 0,
+        codSettledAmount: 0,
+        codSettledTodayAmount: 0,
+      });
     }
-    if (String(order.deliveryOtp || '').trim() !== enteredOtp) {
-      return res.status(400).json({ error: "Incorrect Delivery OTP! Please ask the customer for the correct 4-digit code." });
+    return map.get(key);
+  };
+
+  for (const o of orders || []) {
+    if (!o.assignedRiderId || o.fulfillmentType !== 'DELIVERY') continue;
+    const stats = ensure(o.assignedRiderId);
+    const status = String(o.status || '');
+    const amount = Number(o.totalAmount) || 0;
+
+    if (!status.includes('✅') && !status.includes('❌')) {
+      stats.activeCount += 1;
+      continue;
     }
 
-    const nextStatus = "Delivered ✅";
-    if (!order.coinsAwarded) {
-      const safeAmount = Number(order.totalAmount) || 0;
-      const [coinConfig, orderShop] = await Promise.all([
-        getCoinConfig(),
-        Shop.findById(order.shopId).select('coinsEarnEnabled').lean()
-      ]);
-      const earnedCoins = computeOnlineEarnedCoins(safeAmount, coinConfig, orderShop);
-      const claim = await Order.updateOne(
-        { _id: order._id, coinsAwarded: { $ne: true } },
-        { $set: { coinsAwarded: true, coinsEarned: earnedCoins } }
-      );
-      if (claim.modifiedCount === 1) {
-        order.coinsAwarded = true;
-        order.coinsEarned = earnedCoins;
-        if (earnedCoins > 0 && order.userId && mongoose.Types.ObjectId.isValid(order.userId)) {
-          await User.findByIdAndUpdate(order.userId, { $inc: { coins: earnedCoins } });
+    if (status === 'Delivered ✅') {
+      stats.totalDeliveredCount += 1;
+      const dAt = getEffectiveDeliveryDate(o);
+      const isToday = dAt >= istStart && dAt < istEnd;
+      if (isToday) stats.deliveredTodayCount += 1;
+
+      if (o.paymentMethod === 'POP') {
+        if (isToday) {
+          stats.codTodayAmount += amount;
+          stats.codTodayCount += 1;
+        }
+        if (o.codSettledWithShop) {
+          stats.codSettledAmount += amount;
+          const sAt = o.codSettledAt ? new Date(o.codSettledAt) : dAt;
+          if (sAt >= istStart && sAt < istEnd) {
+            stats.codSettledTodayAmount += amount;
+          }
+        } else {
+          stats.codUnsettledAmount += amount;
+          stats.codUnsettledCount += 1;
         }
       }
     }
+  }
+  return map;
+};
 
-    // In cash on delivery / POP, handover marks the order Paid
-    if (order.paymentMethod === 'POP' && order.paymentStatus !== 'Paid') {
-      order.paymentStatus = 'Paid';
+// Shop: List own delivery boys + live delivery & COD cash stats
+app.get("/shops/:shopId/riders", requireShop, async (req, res) => {
+  try {
+    if (req.params.shopId !== req.shop._id.toString()) {
+      return res.status(403).json({ error: "Not your shop" });
+    }
+    const [shop, deliveryOrders] = await Promise.all([
+      Shop.findById(req.params.shopId).select('canUseDeliveryStaff deliveryEnabledByAdmin deliveryActive deliveryPartners').lean(),
+      Order.find({
+        shopId: req.params.shopId,
+        fulfillmentType: 'DELIVERY',
+        assignedRiderId: { $ne: null },
+      }).select('assignedRiderId fulfillmentType status paymentMethod totalAmount deliveredAt codSettledWithShop codSettledAt statusHistory createdAt').lean(),
+    ]);
+    if (!shop) return res.status(404).json({ error: "Shop not found" });
+
+    const statsMap = computeRiderStatsMap(deliveryOrders);
+    const riders = (shop.deliveryPartners || []).map(p => {
+      const clean = sanitizeRider(p);
+      return {
+        ...clean,
+        stats: statsMap.get(String(p._id)) || {
+          activeCount: 0,
+          deliveredTodayCount: 0,
+          totalDeliveredCount: 0,
+          codTodayAmount: 0,
+          codTodayCount: 0,
+          codUnsettledAmount: 0,
+          codUnsettledCount: 0,
+          codSettledAmount: 0,
+          codSettledTodayAmount: 0,
+        },
+      };
+    });
+
+    res.json({
+      canUseDeliveryStaff: Boolean(shop.canUseDeliveryStaff),
+      deliveryEnabledByAdmin: Boolean(shop.deliveryEnabledByAdmin),
+      deliveryActive: Boolean(shop.deliveryActive),
+      riders,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Shop: Add a delivery boy (requires Admin permission canUseDeliveryStaff)
+app.post("/shops/:shopId/riders", requireShop, async (req, res) => {
+  try {
+    if (req.params.shopId !== req.shop._id.toString()) {
+      return res.status(403).json({ error: "Not your shop" });
+    }
+    if (!req.shop.canUseDeliveryStaff) {
+      return res.status(403).json({ error: "Delivery Staff feature is not enabled for your shop yet. Please request Admin approval." });
+    }
+
+    const name = String(req.body?.name || '').trim();
+    const phone = cleanIndianPhone(req.body?.phone || '');
+    const pin = String(req.body?.pin || '').trim();
+    const vehicle = String(req.body?.vehicle || 'Bike').trim().slice(0, 40) || 'Bike';
+
+    if (name.length < 2) return res.status(400).json({ error: "Delivery boy name must be at least 2 characters." });
+    if (!validatePhone(phone)) return res.status(400).json({ error: "Enter a valid 10-digit Indian mobile number." });
+    if (!/^\d{4}$/.test(pin)) return res.status(400).json({ error: "PIN must be exactly 4 digits (e.g. 1234)." });
+
+    const shop = await Shop.findById(req.params.shopId).select('deliveryPartners');
+    if (!shop) return res.status(404).json({ error: "Shop not found" });
+
+    if ((shop.deliveryPartners || []).some(p => p.phone === phone)) {
+      return res.status(409).json({ error: "A delivery boy with this mobile number already exists in your shop." });
+    }
+
+    const pinHash = await bcrypt.hash(pin, 10);
+    shop.deliveryPartners.push({ name, phone, pinHash, vehicle, isActive: true });
+    await shop.save();
+
+    const created = shop.deliveryPartners[shop.deliveryPartners.length - 1];
+    notifyShopSSE(req.shop._id, 'refresh_orders');
+    res.json({ success: true, rider: sanitizeRider(created) });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Shop: Edit delivery boy name, phone, vehicle, active state, or reset 4-digit PIN
+app.patch("/shops/:shopId/riders/:riderId", requireShop, async (req, res) => {
+  try {
+    if (req.params.shopId !== req.shop._id.toString()) {
+      return res.status(403).json({ error: "Not your shop" });
+    }
+    if (!req.shop.canUseDeliveryStaff) {
+      return res.status(403).json({ error: "Delivery Staff feature is not enabled for your shop by Admin." });
+    }
+    if (!mongoose.isValidObjectId(req.params.riderId)) {
+      return res.status(400).json({ error: "Invalid rider id" });
+    }
+
+    const shop = await Shop.findById(req.params.shopId).select('deliveryPartners +deliveryPartners.pinHash +deliveryPartners.sessionTokens');
+    if (!shop) return res.status(404).json({ error: "Shop not found" });
+
+    const rider = shop.deliveryPartners.id(req.params.riderId);
+    if (!rider) return res.status(404).json({ error: "Delivery boy not found" });
+
+    if (req.body?.name !== undefined) {
+      const cleanName = String(req.body.name || '').trim();
+      if (cleanName.length < 2) return res.status(400).json({ error: "Name must be at least 2 characters." });
+      rider.name = cleanName;
+    }
+    if (req.body?.phone !== undefined) {
+      const cleanPhone = cleanIndianPhone(req.body.phone);
+      if (!validatePhone(cleanPhone)) return res.status(400).json({ error: "Enter a valid 10-digit Indian mobile number." });
+      const duplicate = shop.deliveryPartners.some(
+        p => p._id.toString() !== rider._id.toString() && p.phone === cleanPhone
+      );
+      if (duplicate) return res.status(409).json({ error: "Another delivery boy already uses this mobile number." });
+      rider.phone = cleanPhone;
+    }
+    if (req.body?.vehicle !== undefined) {
+      rider.vehicle = String(req.body.vehicle || 'Bike').trim().slice(0, 40) || 'Bike';
+    }
+    if (req.body?.isActive !== undefined) {
+      rider.isActive = Boolean(req.body.isActive);
+      if (!rider.isActive) rider.sessionTokens = [];
+    }
+    if (req.body?.pin !== undefined && String(req.body.pin).trim() !== '') {
+      const cleanPin = String(req.body.pin).trim();
+      if (!/^\d{4}$/.test(cleanPin)) return res.status(400).json({ error: "PIN must be exactly 4 digits." });
+      rider.pinHash = await bcrypt.hash(cleanPin, 10);
+      rider.sessionTokens = [];
+    }
+
+    await shop.save();
+
+    // Keep active order snapshots in sync if name/phone was corrected.
+    await Order.updateMany(
+      { shopId: req.shop._id, assignedRiderId: rider._id, status: { $nin: ['Delivered ✅', 'Picked Up ✅', 'Cancelled ❌'] } },
+      { $set: { assignedRiderName: rider.name, assignedRiderPhone: rider.phone } }
+    );
+
+    notifyRiderSSE(rider._id, 'refresh_orders');
+    notifyShopSSE(req.shop._id, 'refresh_orders');
+    res.json({ success: true, rider: sanitizeRider(rider) });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Shop: Remove a delivery boy (blocked while active deliveries remain assigned)
+app.delete("/shops/:shopId/riders/:riderId", requireShop, async (req, res) => {
+  try {
+    if (req.params.shopId !== req.shop._id.toString()) {
+      return res.status(403).json({ error: "Not your shop" });
+    }
+    if (!req.shop.canUseDeliveryStaff) {
+      return res.status(403).json({ error: "Delivery Staff feature is not enabled for your shop by Admin." });
+    }
+    if (!mongoose.isValidObjectId(req.params.riderId)) {
+      return res.status(400).json({ error: "Invalid rider id" });
+    }
+
+    const activeAssigned = await Order.countDocuments({
+      shopId: req.shop._id,
+      assignedRiderId: req.params.riderId,
+      fulfillmentType: 'DELIVERY',
+      status: { $not: /✅|❌/ },
+    });
+    if (activeAssigned > 0) {
+      return res.status(400).json({
+        error: `This delivery boy still has ${activeAssigned} active delivery order(s). Reassign or complete them first, or pause the rider instead.`,
+      });
+    }
+
+    await Shop.updateOne(
+      { _id: req.params.shopId },
+      { $pull: { deliveryPartners: { _id: new mongoose.Types.ObjectId(req.params.riderId) } } }
+    );
+    notifyShopSSE(req.shop._id, 'refresh_orders');
+    res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Shop: Mark unsettled COD cash collected by a rider as received by the shop
+app.post("/shops/:shopId/riders/:riderId/settle-cod", requireShop, async (req, res) => {
+  try {
+    if (req.params.shopId !== req.shop._id.toString()) {
+      return res.status(403).json({ error: "Not your shop" });
+    }
+    if (!req.shop.canUseDeliveryStaff) {
+      return res.status(403).json({ error: "Delivery Staff feature is not enabled for your shop by Admin." });
+    }
+    if (!mongoose.isValidObjectId(req.params.riderId)) {
+      return res.status(400).json({ error: "Invalid rider id" });
+    }
+
+    const filter = {
+      shopId: req.shop._id,
+      assignedRiderId: new mongoose.Types.ObjectId(req.params.riderId),
+      fulfillmentType: 'DELIVERY',
+      status: 'Delivered ✅',
+      paymentMethod: 'POP',
+      codSettledWithShop: { $ne: true },
+    };
+    if (Array.isArray(req.body?.orderIds) && req.body.orderIds.length > 0) {
+      const validIds = req.body.orderIds.filter(id => mongoose.isValidObjectId(id)).map(id => new mongoose.Types.ObjectId(id));
+      if (validIds.length === 0) return res.status(400).json({ error: "No valid orderIds supplied." });
+      filter._id = { $in: validIds };
+    }
+
+    const ordersToSettle = await Order.find(filter).select('_id totalAmount').lean();
+    if (ordersToSettle.length === 0) {
+      return res.json({ success: true, settledCount: 0, settledAmount: 0 });
+    }
+
+    const settledAmount = ordersToSettle.reduce((sum, o) => sum + (Number(o.totalAmount) || 0), 0);
+    await Order.updateMany(
+      { _id: { $in: ordersToSettle.map(o => o._id) } },
+      { $set: { codSettledWithShop: true, codSettledAt: new Date() } }
+    );
+
+    notifyRiderSSE(req.params.riderId, 'refresh_orders');
+    notifyShopSSE(req.shop._id, 'refresh_orders');
+    res.json({ success: true, settledCount: ordersToSettle.length, settledAmount });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Shop: Assign or unassign a delivery boy on a delivery order
+app.post("/orders/:id/assign-rider", requireShop, async (req, res) => {
+  try {
+    if (!req.shop.canUseDeliveryStaff) {
+      return res.status(403).json({ error: "Delivery Staff feature is not enabled for your shop by Admin." });
+    }
+    if (!mongoose.isValidObjectId(req.params.id)) {
+      return res.status(400).json({ error: "Invalid order id" });
+    }
+    const order = await Order.findById(req.params.id);
+    if (!order) return res.status(404).json({ error: "Order not found" });
+    if (order.shopId.toString() !== req.shop._id.toString()) {
+      return res.status(403).json({ error: "Not your order" });
+    }
+    if (order.fulfillmentType !== 'DELIVERY') {
+      return res.status(400).json({ error: "Only Home Delivery orders can be assigned to a delivery boy." });
+    }
+    if (order.status?.includes('✅') || order.status?.includes('❌')) {
+      return res.status(400).json({ error: "Cannot reassign a closed order." });
+    }
+
+    const prevRiderId = order.assignedRiderId ? String(order.assignedRiderId) : null;
+    const reqRiderId = req.body?.riderId ? String(req.body.riderId).trim() : '';
+
+    if (!reqRiderId) {
+      order.assignedRiderId = null;
+      order.assignedRiderName = '';
+      order.assignedRiderPhone = '';
+      order.assignedAt = null;
+    } else {
+      const rider = (req.shop.deliveryPartners || []).find(
+        p => p._id.toString() === reqRiderId && p.isActive !== false
+      );
+      if (!rider) {
+        return res.status(400).json({ error: "Selected delivery boy is paused or not found." });
+      }
+      order.assignedRiderId = rider._id;
+      order.assignedRiderName = rider.name;
+      order.assignedRiderPhone = rider.phone;
+      order.assignedAt = new Date();
+    }
+
+    await order.save();
+    notifyShopSSE(req.shop._id, 'refresh_orders');
+    if (prevRiderId && prevRiderId !== String(order.assignedRiderId || '')) {
+      notifyRiderSSE(prevRiderId, 'refresh_orders');
+    }
+    if (order.assignedRiderId) {
+      notifyRiderSSE(order.assignedRiderId, 'refresh_orders');
+    }
+    res.json({ success: true, order });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Rider Auth: Login with 10-digit Phone + 4-digit PIN (+ optional shopId selector)
+app.post("/rider-login", async (req, res) => {
+  try {
+    const cleanPhone = cleanIndianPhone(req.body?.phone || '');
+    const cleanPin = String(req.body?.pin || '').trim();
+    const shopId = req.body?.shopId ? String(req.body.shopId).trim() : '';
+
+    if (!validatePhone(cleanPhone)) {
+      return res.status(400).json({ error: "Please enter a valid 10-digit mobile number." });
+    }
+    if (!/^\d{4}$/.test(cleanPin)) {
+      return res.status(400).json({ error: "Please enter your 4-digit PIN." });
+    }
+
+    const query = { "deliveryPartners.phone": cleanPhone };
+    if (shopId) {
+      if (!mongoose.Types.ObjectId.isValid(shopId)) {
+        return res.status(400).json({ error: "Invalid shop selection." });
+      }
+      query._id = new mongoose.Types.ObjectId(shopId);
+    }
+
+    const candidateShops = await Shop.find(query)
+      .select('name phone fullAddress pincode location canUseDeliveryStaff deliveryEnabledByAdmin deliveryActive deliveryPartners +deliveryPartners.pinHash')
+      .lean();
+
+    const pinMatches = [];
+    for (const s of candidateShops) {
+      const partner = (s.deliveryPartners || []).find(p => p.phone === cleanPhone);
+      if (!partner || !partner.pinHash) continue;
+      const ok = await bcrypt.compare(cleanPin, partner.pinHash);
+      if (ok) pinMatches.push({ shop: s, partner });
+    }
+
+    if (pinMatches.length === 0) {
+      return res.status(401).json({ error: "Invalid mobile number or 4-digit PIN." });
+    }
+
+    const eligibleMatches = pinMatches.filter(m => m.shop.canUseDeliveryStaff && m.partner.isActive !== false);
+    if (eligibleMatches.length === 0) {
+      const first = pinMatches[0];
+      if (!first.shop.canUseDeliveryStaff) {
+        return res.status(403).json({ error: "Delivery Staff feature is not enabled for your shop by Admin yet." });
+      }
+      return res.status(403).json({ error: "Your delivery account is paused by the shopkeeper." });
+    }
+
+    if (eligibleMatches.length > 1 && !shopId) {
+      return res.status(409).json({
+        multipleShops: true,
+        error: "Multiple shops found for this mobile number. Please select your shop.",
+        shops: eligibleMatches.map(m => ({
+          _id: m.shop._id,
+          name: m.shop.name,
+          fullAddress: m.shop.fullAddress,
+          pincode: m.shop.pincode,
+          riderName: m.partner.name,
+        })),
+      });
+    }
+
+    const chosen = eligibleMatches[0];
+    const token = crypto.randomBytes(32).toString('hex');
+    await Shop.updateOne(
+      { _id: chosen.shop._id, "deliveryPartners._id": chosen.partner._id },
+      {
+        $push: {
+          "deliveryPartners.$.sessionTokens": {
+            $each: [{ token, createdAt: new Date() }],
+            $slice: -10,
+          },
+        },
+      }
+    );
+
+    res.json({
+      token,
+      rider: sanitizeRider(chosen.partner),
+      shop: {
+        _id: chosen.shop._id,
+        name: chosen.shop.name,
+        phone: chosen.shop.phone,
+        fullAddress: chosen.shop.fullAddress,
+        pincode: chosen.shop.pincode,
+        location: chosen.shop.location,
+      },
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Rider Auth: Logout current rider device session
+app.post("/rider/logout", requireRider, async (req, res) => {
+  try {
+    const token = extractBearer(req);
+    await Shop.updateOne(
+      { _id: req.shop._id, "deliveryPartners._id": req.rider._id },
+      { $pull: { "deliveryPartners.$.sessionTokens": { token } } }
+    );
+    res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Rider: Fetch Active Deliveries + Past History + Today's COD Cash Summary
+app.get("/rider/orders", requireRider, async (req, res) => {
+  try {
+    const range = String(req.query.range || 'today').toLowerCase();
+    const allRiderOrders = await Order.find({
+      shopId: req.shop._id,
+      fulfillmentType: 'DELIVERY',
+      assignedRiderId: req.rider._id,
+    }).sort({ createdAt: -1 }).lean();
+
+    const statsMap = computeRiderStatsMap(allRiderOrders);
+    const summary = statsMap.get(String(req.rider._id)) || {
+      activeCount: 0,
+      deliveredTodayCount: 0,
+      totalDeliveredCount: 0,
+      codTodayAmount: 0,
+      codTodayCount: 0,
+      codUnsettledAmount: 0,
+      codUnsettledCount: 0,
+      codSettledAmount: 0,
+      codSettledTodayAmount: 0,
+    };
+
+    const activeOrders = [];
+    const completedAll = [];
+    for (const o of allRiderOrders) {
+      const s = String(o.status || '');
+      if (!s.includes('✅') && !s.includes('❌')) {
+        activeOrders.push(stripRiderSensitiveOrderFields(o));
+      } else {
+        completedAll.push(stripRiderSensitiveOrderFields(o));
+      }
+    }
+
+    const { start: istStart, end: istEnd } = getIstDayBounds();
+    const sevenDaysAgo = new Date(istStart.getTime() - 6 * 24 * 60 * 60 * 1000);
+    const pastOrders = completedAll.filter(o => {
+      if (range === 'all') return true;
+      const dAt = getEffectiveDeliveryDate(o);
+      if (range === '7d') return dAt >= sevenDaysAgo;
+      return dAt >= istStart && dAt < istEnd;
+    });
+
+    res.json({
+      rider: req.rider,
+      shop: {
+        _id: req.shop._id,
+        name: req.shop.name,
+        phone: req.shop.phone,
+        fullAddress: req.shop.fullAddress,
+        location: req.shop.location,
+      },
+      summary,
+      activeOrders,
+      pastOrders,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Rider: Start Delivery -> moves assigned order to Out for Delivery 🛵
+app.post("/rider/orders/:id/start-delivery", requireRider, async (req, res) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id)) {
+      return res.status(400).json({ error: "Invalid order id" });
+    }
+    const order = await Order.findById(req.params.id);
+    if (!order) return res.status(404).json({ error: "Order not found" });
+    if (order.shopId.toString() !== req.shop._id.toString() || String(order.assignedRiderId || '') !== req.rider._id.toString()) {
+      return res.status(403).json({ error: "This order is not assigned to you." });
+    }
+    if (order.fulfillmentType !== 'DELIVERY') {
+      return res.status(400).json({ error: "Not a delivery order." });
+    }
+    if (order.status?.includes('✅') || order.status?.includes('❌')) {
+      return res.status(400).json({ error: "Order is already closed." });
+    }
+    if (order.status === 'Out for Delivery 🛵') {
+      return res.json({ success: true, order: stripRiderSensitiveOrderFields(order) });
+    }
+    const nextStatus = 'Out for Delivery 🛵';
+    if (!isValidOrderTransition(order.status, nextStatus)) {
+      return res.status(400).json({ error: `Wait for shop to accept order first (currently: ${order.status}).` });
     }
 
     order.statusHistory = [...(order.statusHistory || []), { status: nextStatus, at: new Date() }];
     order.status = nextStatus;
     await order.save();
+    await notifyOrderStatusChange(order, nextStatus);
+    res.json({ success: true, order: stripRiderSensitiveOrderFields(order) });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
 
-    if (order.userId && mongoose.Types.ObjectId.isValid(order.userId)) {
-      try {
-        const shortId = order._id.toString().slice(-5).toUpperCase();
-        const { type, title, message } = orderNotificationFor(nextStatus, shortId);
-        await Notification.create({
-          userId: order.userId,
-          orderId: order._id,
-          type,
-          title,
-          message,
-        });
-        await sendPushNotification(order.userId, title, message);
-      } catch (notifErr) {
-        console.log("Notification skipped:", notifErr.message);
+// Rider: Verify customer's 4-digit OTP at doorstep and complete delivery
+app.post("/rider/orders/:id/verify-delivery-otp", requireRider, async (req, res) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id)) {
+      return res.status(400).json({ error: "Invalid order id" });
+    }
+    const order = await Order.findById(req.params.id);
+    if (!order) return res.status(404).json({ error: "Order not found" });
+    if (order.shopId.toString() !== req.shop._id.toString() || String(order.assignedRiderId || '') !== req.rider._id.toString()) {
+      return res.status(403).json({ error: "This order is not assigned to you." });
+    }
+    const updated = await completeDeliveryOrderWithOtp(order, req.body?.otp);
+    res.json({ success: true, order: stripRiderSensitiveOrderFields(updated) });
+  } catch (err) {
+    if (err.status) return res.status(err.status).json({ error: err.message });
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Admin: Platform-wide Delivery Staff & Home Delivery Control Overview
+app.get("/admin/delivery-overview", requireAdmin, async (req, res) => {
+  try {
+    const [shops, deliveryOrders] = await Promise.all([
+      Shop.find()
+        .select('name ownerName phone fullAddress pincode isOpen location deliveryEnabledByAdmin deliveryActive deliveryMinOrder deliveryFee deliveryMaxDistanceKm deliveryEstimatedMins canUseDeliveryStaff deliveryPartners')
+        .sort({ name: 1 })
+        .lean(),
+      Order.find({ fulfillmentType: 'DELIVERY' })
+        .sort({ createdAt: -1 })
+        .limit(1000)
+        .select('-deliveryOtp')
+        .lean(),
+    ]);
+
+    const { start: istStart, end: istEnd } = getIstDayBounds();
+    const riderStatsMap = computeRiderStatsMap(deliveryOrders);
+
+    const shopStatsMap = new Map();
+    const shopNameMap = new Map();
+    for (const s of shops) {
+      shopNameMap.set(String(s._id), { name: s.name, phone: s.phone });
+      shopStatsMap.set(String(s._id), { activeDeliveries: 0, deliveredToday: 0, totalDeliveries: 0 });
+    }
+
+    let activeDeliveriesNow = 0;
+    let deliveredToday = 0;
+    let codCollectedToday = 0;
+    let codUnsettledTotal = 0;
+
+    for (const o of deliveryOrders) {
+      const sid = String(o.shopId);
+      const st = shopStatsMap.get(sid);
+      const status = String(o.status || '');
+      const amount = Number(o.totalAmount) || 0;
+
+      if (!status.includes('✅') && !status.includes('❌')) {
+        activeDeliveriesNow += 1;
+        if (st) st.activeDeliveries += 1;
+      } else if (status === 'Delivered ✅') {
+        if (st) st.totalDeliveries += 1;
+        const dAt = getEffectiveDeliveryDate(o);
+        const isToday = dAt >= istStart && dAt < istEnd;
+        if (isToday) {
+          deliveredToday += 1;
+          if (st) st.deliveredToday += 1;
+        }
+        if (o.paymentMethod === 'POP') {
+          if (isToday) codCollectedToday += amount;
+          if (!o.codSettledWithShop) codUnsettledTotal += amount;
+        }
       }
     }
 
-    notifyUserSSE(String(order.userId), 'refresh_orders');
-    res.json({ success: true, order });
+    let totalRiders = 0;
+    let activeRiders = 0;
+    const enrichedShops = shops.map(s => {
+      const riders = (s.deliveryPartners || []).map(p => {
+        totalRiders += 1;
+        if (p.isActive !== false) activeRiders += 1;
+        return {
+          ...sanitizeRider(p),
+          stats: riderStatsMap.get(String(p._id)) || {
+            activeCount: 0,
+            deliveredTodayCount: 0,
+            totalDeliveredCount: 0,
+            codTodayAmount: 0,
+            codTodayCount: 0,
+            codUnsettledAmount: 0,
+            codUnsettledCount: 0,
+            codSettledAmount: 0,
+            codSettledTodayAmount: 0,
+          },
+        };
+      });
+      return {
+        _id: s._id,
+        name: s.name,
+        ownerName: s.ownerName,
+        phone: s.phone,
+        fullAddress: s.fullAddress,
+        pincode: s.pincode,
+        isOpen: Boolean(s.isOpen),
+        hasLocation: Boolean(s.location?.coordinates?.length === 2),
+        deliveryEnabledByAdmin: Boolean(s.deliveryEnabledByAdmin),
+        deliveryActive: Boolean(s.deliveryActive),
+        deliveryMinOrder: Number(s.deliveryMinOrder) || 0,
+        deliveryFee: Number(s.deliveryFee) || 0,
+        deliveryMaxDistanceKm: Number(s.deliveryMaxDistanceKm) || 3,
+        deliveryEstimatedMins: Number(s.deliveryEstimatedMins) || 30,
+        canUseDeliveryStaff: Boolean(s.canUseDeliveryStaff),
+        riders,
+        deliveryStats: shopStatsMap.get(String(s._id)) || { activeDeliveries: 0, deliveredToday: 0, totalDeliveries: 0 },
+      };
+    });
+
+    const recentOrders = deliveryOrders.slice(0, 80).map(o => {
+      const shopInfo = shopNameMap.get(String(o.shopId)) || {};
+      return {
+        ...o,
+        shopName: shopInfo.name || 'Shop',
+        shopPhone: shopInfo.phone || '',
+      };
+    });
+
+    res.json({
+      kpis: {
+        totalShopsWithDelivery: shops.filter(s => s.deliveryEnabledByAdmin).length,
+        totalShopsWithStaff: shops.filter(s => s.canUseDeliveryStaff).length,
+        totalRiders,
+        activeRiders,
+        activeDeliveriesNow,
+        deliveredToday,
+        codCollectedToday,
+        codUnsettledTotal,
+      },
+      shops: enrichedShops,
+      recentOrders,
+    });
   } catch (err) {
-    console.error("Backend Verify Delivery OTP Error:", err);
     res.status(500).json({ error: err.message });
   }
 });
@@ -3036,6 +4066,12 @@ app.post("/orders/:id/mark-paid", requireShop, async (req, res) => {
     if (!order) return res.status(404).json({ error: "Order not found" });
     if (order.shopId.toString() !== req.shop._id.toString()) {
       return res.status(403).json({ error: "Not your order" });
+    }
+    if (order.status?.includes('✅') || order.status?.includes('❌')) {
+      return res.status(400).json({ error: "Order is already closed." });
+    }
+    if (order.fulfillmentType !== 'DELIVERY' || !order.deliveryOtp) {
+      return res.status(400).json({ error: "This order does not use delivery OTP handover." });
     }
     if (order.paymentMethod !== 'UPI') {
       return res.status(400).json({ error: "This order is not a UPI order." });
@@ -4654,11 +5690,14 @@ app.get("/shared-baskets/:id", async (req, res) => {
 // At most one is isDefault:true; the helper below clears the previous default
 // on each set-default so the constraint can't drift. All routes are bearer-
 // token gated and confined to the requesting user's own document.
-const ADDRESS_WRITABLE = ['label', 'line1', 'line2', 'landmark', 'pincode', 'latitude', 'longitude', 'accuracy'];
+const ADDRESS_WRITABLE = ['label', 'line1', 'line2', 'landmark', 'pincode', 'phone', 'latitude', 'longitude', 'accuracy'];
 const sanitizeAddressBody = (src = {}) => {
   const out = {};
   for (const k of ['label', 'line1', 'line2', 'landmark', 'pincode']) {
     if (src[k] !== undefined) out[k] = String(src[k] || '').slice(0, 200);
+  }
+  if (src.phone !== undefined) {
+    out.phone = String(src.phone || '').replace(/\D/g, '').slice(-10);
   }
   if (src.latitude !== undefined && src.latitude !== null && !isNaN(Number(src.latitude))) {
     out.latitude = Number(src.latitude);
@@ -4839,17 +5878,6 @@ app.post("/shop-login", async (req, res) => {
     res.json({ ...safe, sessionToken });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
-// Haversine distance in kilometres between two [lng, lat] pairs.
-const haversineKm = (lng1, lat1, lng2, lat2) => {
-  const R = 6371; // earth radius, km
-  const toRad = (d) => (d * Math.PI) / 180;
-  const dLat = toRad(lat2 - lat1);
-  const dLng = toRad(lng2 - lng1);
-  const a = Math.sin(dLat / 2) ** 2
-    + Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) ** 2;
-  return 2 * R * Math.asin(Math.sqrt(a));
-};
-
 app.get("/shops/all/:pincode", async (req, res) => {
   try {
     const pin = String(req.params.pincode || '').trim();
@@ -4901,7 +5929,8 @@ app.patch("/shops/:id/location", requireShop, async (req, res) => {
       { location: { type: 'Point', coordinates: [lng, lat] } },
       { new: true }
     );
-    res.json(updated);
+    invalidateShopLeanMenuCache(req.params.id);
+    res.json(await getSlimShop(req.params.id) || updated);
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
@@ -4977,6 +6006,92 @@ app.get("/geocode/reverse", async (req, res) => {
     res.json(parsed);
   } catch (err) {
     res.status(502).json({ error: "Reverse geocoding failed" });
+  }
+});
+
+const searchGeocodeCache = new Map();
+const SEARCH_GEOCODE_TTL_MS = 6 * 60 * 60 * 1000;
+
+app.get("/geocode/search", async (req, res) => {
+  try {
+    const q = String(req.query.q || '').trim();
+    if (q.length < 2) return res.json([]);
+
+    const lat = Number(req.query.lat);
+    const lng = Number(req.query.lng);
+    const hasBias = Number.isFinite(lat) && Number.isFinite(lng) && Math.abs(lat) <= 90 && Math.abs(lng) <= 180;
+    const cacheKey = `${q.toLowerCase()}|${hasBias ? `${lat.toFixed(2)},${lng.toFixed(2)}` : 'in'}`;
+    const cached = searchGeocodeCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return res.json(cached.data);
+    }
+
+    const photonUrl = `https://photon.komoot.io/api/?q=${encodeURIComponent(q)}&limit=6&lang=en&bbox=68.1,6.5,97.4,37.1${hasBias ? `&lat=${encodeURIComponent(lat)}&lon=${encodeURIComponent(lng)}` : ''}`;
+    const nominatimUrl = `https://nominatim.openstreetmap.org/search?format=jsonv2&q=${encodeURIComponent(q)}&countrycodes=in&addressdetails=1&limit=6&accept-language=en`;
+
+    const [photonRes, nomRes] = await Promise.allSettled([
+      fetch(photonUrl, { headers: { "User-Agent": "Zeepzy/1.0 (https://zeepzy.in)" }, signal: AbortSignal.timeout(4500) })
+        .then(r => (r.ok ? r.json() : null)),
+      fetch(nominatimUrl, { headers: { "User-Agent": "Zeepzy/1.0 (https://zeepzy.in)" }, signal: AbortSignal.timeout(4500) })
+        .then(r => (r.ok ? r.json() : null)),
+    ]);
+
+    const results = [];
+    const seen = new Set();
+    const pushItem = (item) => {
+      if (!Number.isFinite(item.latitude) || !Number.isFinite(item.longitude) || !item.label) return;
+      const key = `${item.latitude.toFixed(3)},${item.longitude.toFixed(3)}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      results.push(item);
+    };
+
+    if (photonRes.status === 'fulfilled' && Array.isArray(photonRes.value?.features)) {
+      for (const f of photonRes.value.features) {
+        const coords = f?.geometry?.coordinates;
+        if (!Array.isArray(coords) || coords.length < 2) continue;
+        const p = f.properties || {};
+        const title = p.name || p.street || p.locality || p.district || p.city || '';
+        const subtitle = [p.street !== title ? p.street : '', p.locality || p.suburb, p.city || p.county, p.state, p.postcode]
+          .filter(Boolean)
+          .filter((v, i, arr) => arr.indexOf(v) === i)
+          .join(', ');
+        const label = [title, subtitle].filter(Boolean).join(' · ') || subtitle;
+        pushItem({
+          name: title || subtitle,
+          subtitle,
+          label,
+          latitude: Number(coords[1]),
+          longitude: Number(coords[0]),
+          pincode: /^\d{6}$/.test(String(p.postcode || '')) ? String(p.postcode) : '',
+        });
+      }
+    }
+
+    if (nomRes.status === 'fulfilled' && Array.isArray(nomRes.value)) {
+      for (const n of nomRes.value) {
+        const addr = n.address || {};
+        const parts = String(n.display_name || '').split(',').map(s => s.trim()).filter(Boolean);
+        const title = parts[0] || '';
+        const subtitle = parts.slice(1, 4).join(', ');
+        const rawPin = String(addr.postcode || '').replace(/\s+/g, '');
+        pushItem({
+          name: title,
+          subtitle,
+          label: parts.slice(0, 4).join(', '),
+          latitude: Number(n.lat),
+          longitude: Number(n.lon),
+          pincode: /^\d{6}$/.test(rawPin) ? rawPin : '',
+        });
+      }
+    }
+
+    const finalResults = results.slice(0, 8);
+    if (searchGeocodeCache.size >= 500) searchGeocodeCache.clear();
+    searchGeocodeCache.set(cacheKey, { data: finalResults, expiresAt: Date.now() + SEARCH_GEOCODE_TTL_MS });
+    res.json(finalResults);
+  } catch {
+    res.json([]);
   }
 });
 
@@ -5074,7 +6189,7 @@ app.get("/shops/:id/checkout-info", async (req, res) => {
       return res.status(400).json({ error: "Invalid shop id" });
     }
     const shop = await Shop.findById(req.params.id)
-      .select('name isOpen acceptsPreOrders isAcceptingOrders shopImage operatingHours fullAddress pincode upiId gst fssai coinsRedeemEnabled coinsEarnEnabled deliveryEnabledByAdmin deliveryActive deliveryMinOrder deliveryFee deliveryMaxDistanceKm deliveryEstimatedMins inventory.product inventory.inStock inventory.sellingPrice')
+      .select('name isOpen acceptsPreOrders isAcceptingOrders shopImage operatingHours fullAddress pincode location upiId gst fssai coinsRedeemEnabled coinsEarnEnabled deliveryEnabledByAdmin deliveryActive deliveryMinOrder deliveryFee deliveryMaxDistanceKm deliveryEstimatedMins inventory.product inventory.inStock inventory.sellingPrice')
       .lean();
     if (!shop) return res.status(404).json({ error: "Shop not found" });
     res.json(shop);
@@ -6825,6 +7940,18 @@ app.get("/public/bill/:orderId", async (req, res) => {
       _id: order._id,
       shortId: String(order._id).slice(-5).toUpperCase(),
       orderSource: order.orderSource || "ONLINE",
+      fulfillmentType: order.fulfillmentType || "PICKUP",
+      deliveryFee: round2(order.deliveryFee),
+      deliveryAddress: order.fulfillmentType === "DELIVERY" && order.deliveryAddress
+        ? {
+            label: order.deliveryAddress.label || "",
+            line1: order.deliveryAddress.line1 || "",
+            line2: order.deliveryAddress.line2 || "",
+            landmark: order.deliveryAddress.landmark || "",
+            pincode: order.deliveryAddress.pincode || "",
+            phone: order.deliveryAddress.phone || "",
+          }
+        : null,
       status: order.status,
       paymentMethod: order.paymentMethod,
       paymentStatus: order.paymentStatus,
@@ -7860,9 +8987,19 @@ app.post("/orders/:id/khata-request", requireShop, async (req, res) => {
     if (order.shopId.toString() !== req.shop._id.toString()) {
       return res.status(403).json({ error: "Not your order" });
     }
+    if (order.status?.includes('✅') || order.status?.includes('❌')) {
+      return res.status(400).json({ error: "Order is already closed." });
+    }
+    if (order.fulfillmentType !== 'DELIVERY' || !order.deliveryOtp) {
+      return res.status(400).json({ error: "This order does not use delivery OTP handover." });
+    }
 
     if (order.status?.includes('❌') || order.status?.includes('Cancelled')) {
       return res.status(400).json({ error: "Cannot bill a cancelled order to Khata." });
+    }
+
+    if (order.fulfillmentType === 'DELIVERY') {
+      return res.status(400).json({ error: "Khata billing is only available for Store Pickup orders, not Home Delivery." });
     }
 
     const statusLower = String(order.status || "").toLowerCase();
@@ -7934,6 +9071,12 @@ app.post("/orders/:id/khata-cancel", requireShop, async (req, res) => {
 
     if (order.shopId.toString() !== req.shop._id.toString()) {
       return res.status(403).json({ error: "Not your order" });
+    }
+    if (order.status?.includes('✅') || order.status?.includes('❌')) {
+      return res.status(400).json({ error: "Order is already closed." });
+    }
+    if (order.fulfillmentType !== 'DELIVERY' || !order.deliveryOtp) {
+      return res.status(400).json({ error: "This order does not use delivery OTP handover." });
     }
 
     if (order.khataRequest?.status !== 'pending') {
@@ -8244,7 +9387,7 @@ const SHOP_ADMIN_WRITABLE = [
   'password', 'pincode', 'serviceablePincodes', 'isOpen', 'isAcceptingOrders',
   'fssai', 'gst', 'panNumber', 'upiId', 'inventoryMode', 'canAddMasterProducts',
   'canUseBarcodeScanner', 'canReassignBarcode', 'canUseCounterPos', 'canUseCombos',
-  'canRequestCatalogItems', 'canEditMrp',
+  'canRequestCatalogItems', 'canEditMrp', 'canUseDeliveryStaff',
   'coinsRedeemEnabled', 'coinsEarnEnabled',
   'deliveryEnabledByAdmin', 'deliveryActive', 'deliveryMinOrder', 'deliveryFee',
   'deliveryMaxDistanceKm', 'deliveryEstimatedMins',
