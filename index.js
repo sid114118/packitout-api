@@ -565,6 +565,7 @@ const orderSchema = new mongoose.Schema({
   // money lands instantly in the shop's bank).
   paymentMethod: { type: String, enum: ['UPI', 'POP', 'CASH', 'KHATA'], default: 'POP' },
   paymentStatus: { type: String, enum: ['Unpaid', 'PartiallyPaid', 'PendingVerification', 'Paid'], default: 'Unpaid' },
+  upiTransactionId: { type: String, default: '', trim: true },
   paidAmount: { type: Number, default: 0 },
   paidVia: { type: String, enum: ['NONE', 'CASH', 'UPI'], default: 'NONE' },
   khataAmount: { type: Number, default: 0 },
@@ -668,6 +669,7 @@ orderSchema.index({ userId: 1, createdAt: -1 });
 orderSchema.index({ shopId: 1, paymentMethod: 1, createdAt: 1 });
 orderSchema.index({ shopId: 1, createdAt: -1 });
 orderSchema.index({ assignedRiderId: 1, createdAt: -1 });
+orderSchema.index({ shopId: 1, upiTransactionId: 1 }, { sparse: true });
 const Order = mongoose.model("Order", orderSchema);
 
 // 📒 STORE KHATA (UDHAAR / CREDIT LEDGER) SCHEMAS
@@ -2814,10 +2816,24 @@ const validateDeliveryOrder = (shop, itemTotal, rawDeliveryAddress) => {
 // NOT in this list — it comes from the bearer-token session (req.user._id) so
 // callers can't impersonate other users.
 const ORDER_CREATE_WRITABLE = [
-  'shopId', 'items', 'imageUrl', 'paymentMethod',
+  'shopId', 'items', 'imageUrl', 'paymentMethod', 'upiTransactionId',
   'pickupTime', 'isUrgent',
   'fulfillmentType', 'deliveryAddress', 'deliveryFee',
 ];
+
+const validateUpiTransactionId = (raw) => {
+  const clean = String(raw || '').trim().replace(/\s+/g, '').toUpperCase();
+  if (!clean) {
+    return { ok: false, error: "Please enter the UPI Transaction ID / 12-digit UTR number from your payment app." };
+  }
+  if (!/^[A-Z0-9_-]{8,45}$/.test(clean)) {
+    return { ok: false, error: "Transaction ID / UTR should be 8 to 45 characters (letters or digits only, no spaces)." };
+  }
+  if (/^(.)\1+$/.test(clean) || clean === '12345678' || clean === '1234567890' || clean === '123456789012') {
+    return { ok: false, error: "Please enter the real UPI Transaction ID / UTR shown on your payment receipt." };
+  }
+  return { ok: true, value: clean };
+};
 
 // 🔐 Bearer-token gated. The old route was unauth'd, so anyone could POST an
 // order on any user's behalf, drain their coins, or attribute it to any shop.
@@ -2867,12 +2883,28 @@ app.post("/orders", requireUser, async (req, res) => {
       return res.status(400).json({ error: "This shop is closed and is not accepting pre-orders right now." });
     }
 
-    // If UPI is chosen, the shop must have a UPI ID on file — otherwise the
-    // customer has nowhere to send the money. Surface the error at checkout time.
+    // If UPI is chosen, the shop must have a UPI ID on file AND customer must
+    // provide a valid non-duplicate Transaction ID / UTR before coin debit.
+    let verifiedUpiTxnId = '';
     if (method === 'UPI') {
       if (!shop.upiId || !String(shop.upiId).includes('@')) {
-        return res.status(400).json({ error: "This shop has not set a UPI ID — please choose Pay on Pickup instead." });
+        return res.status(400).json({ error: "This shop has not set a UPI ID — please choose Cash on Delivery / Pay on Shop instead." });
       }
+      const utrCheck = validateUpiTransactionId(body.upiTransactionId);
+      if (!utrCheck.ok) {
+        return res.status(400).json({ error: utrCheck.error });
+      }
+      const dupUtr = await Order.findOne({
+        shopId: body.shopId,
+        upiTransactionId: utrCheck.value,
+        status: { $not: /❌/ },
+      }).select('_id').lean();
+      if (dupUtr) {
+        return res.status(409).json({
+          error: "This UPI Transaction ID / UTR has already been used for an order at this store. Please check your payment receipt.",
+        });
+      }
+      verifiedUpiTxnId = utrCheck.value;
     }
 
     // Validate Home Delivery eligibility, minimum order, required GPS/map pin,
@@ -2922,6 +2954,7 @@ app.post("/orders", requireUser, async (req, res) => {
       coinsUsed: actualCoinsUsed,
       status: initialStatus,
       paymentStatus: initialPaymentStatus,
+      upiTransactionId: verifiedUpiTxnId,
       isUrgent: Boolean(body.isUrgent),
       statusHistory: [{ status: initialStatus, at: new Date() }],
     });
