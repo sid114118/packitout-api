@@ -208,6 +208,13 @@ mongoose.connect(MONGO_URI, {
     } catch (e) {
       console.error("⚠️ Order.syncIndexes failed:", e.message);
     }
+    // 🧹 TTL index sync for Notification: auto-delete notifications after 30 days
+    try {
+      await mongoose.model("Notification").syncIndexes();
+      console.log("✅ Notification indexes in sync (30-day TTL)");
+    } catch (e) {
+      console.error("⚠️ Notification.syncIndexes failed:", e.message);
+    }
 
     // 🔫 One-time idempotent cleanup for the 12 known duplicate-barcode products (6 pairs)
     // and sync of MasterProduct Partial Unique Index on non-empty barcodes.
@@ -299,6 +306,7 @@ const shopSchema = new mongoose.Schema({
   deliveryFee: { type: Number, default: 0 },
   deliveryMaxDistanceKm: { type: Number, default: 3 },
   deliveryEstimatedMins: { type: Number, default: 30 },
+  khataLegacySynced: { type: Boolean, default: false },
   inventoryMode: { type: String, enum: ['manual', 'stock_count'], default: 'manual' },
   inventory: [{
     product: { type: mongoose.Schema.Types.ObjectId, ref: 'MasterProduct' },
@@ -593,6 +601,14 @@ const orderSchema = new mongoose.Schema({
   // unset. Prevents shops from toggling status back and forth and re-awarding
   // coins, and prevents two concurrent PATCH /orders/:id from both crediting.
   coinsAwarded: { type: Boolean, default: false },
+  // Stock deduction / restore tracking for online & parchi orders (Option B:
+  // stock deducts when the order is accepted, and restores once if cancelled).
+  stockDeducted: { type: Boolean, default: false },
+  stockRestored: { type: Boolean, default: false },
+  stockDeductedItems: {
+    type: [{ productId: String, qty: Number, _id: false }],
+    default: [],
+  },
   // 🕒 Customer-chosen pickup time, set at checkout. Null when the order is urgent (ASAP).
   pickupTime: { type: Date, default: null },
   isUrgent: { type: Boolean, default: false },
@@ -781,6 +797,7 @@ const notificationSchema = new mongoose.Schema({
 });
 notificationSchema.index({ userId: 1, createdAt: -1 });
 notificationSchema.index({ shopId: 1, createdAt: -1 });
+notificationSchema.index({ createdAt: 1 }, { expireAfterSeconds: 30 * 24 * 60 * 60 });
 
 // Automatically push SSE events when a notification is created
 notificationSchema.post('save', function (doc) {
@@ -1735,6 +1752,20 @@ app.post("/admin/orders/:id/force-accept", requireAdmin, async (req, res) => {
     const reason = (req.body && req.body.reason) || 'admin force-accept';
     const newStatus = 'Accepted 👨‍🍳';
 
+    const stockClaim = await Order.updateOne(
+      { _id: order._id, status: 'Pending', stockDeducted: { $ne: true } },
+      { $set: { stockDeducted: true } }
+    );
+    if (stockClaim.modifiedCount === 1) {
+      try {
+        const { deductedEntries } = await adjustShopStockForItems(order.shopId, order.items, -1);
+        order.stockDeducted = true;
+        order.stockDeductedItems = deductedEntries;
+      } catch (stockErr) {
+        console.error('force-accept stock adjust failed:', stockErr.message);
+      }
+    }
+
     order.status = newStatus;
     order.statusHistory = [...(order.statusHistory || []), { status: newStatus, at: new Date() }];
     order.opsLog = [...(order.opsLog || []), { action: 'force_accept', adminName, text: reason, at: new Date() }];
@@ -2552,7 +2583,7 @@ const computeTrustedTotal = async (shopId, items, coinsUsed) => {
 
     if (hasCombos) {
       const shopDoc = await Shop.findById(shopId)
-        .select('name isOpen acceptsPreOrders upiId deliveryEnabledByAdmin deliveryActive deliveryFee coinsRedeemEnabled coinsEarnEnabled inventory combos')
+        .select('name isOpen acceptsPreOrders upiId deliveryEnabledByAdmin deliveryActive deliveryFee coinsRedeemEnabled coinsEarnEnabled inventoryMode inventory combos')
         .lean();
       if (!shopDoc) throw new Error("Shop not found");
       shop = shopDoc;
@@ -2594,6 +2625,7 @@ const computeTrustedTotal = async (shopId, items, coinsUsed) => {
             deliveryFee: 1,
             coinsRedeemEnabled: 1,
             coinsEarnEnabled: 1,
+            inventoryMode: 1,
             combos: 1,
             inventory: {
               $filter: {
@@ -2650,6 +2682,9 @@ const computeTrustedTotal = async (shopId, items, coinsUsed) => {
         const inv = invByProductId[pid];
         if (!inv) throw new Error(`Product in combo "${combo.name}" is not in shop inventory.`);
         if (inv.inStock === false) throw new Error(`Product "${inv.product?.name || 'Item'}" in combo "${combo.name}" is currently out of stock.`);
+        if (shop.inventoryMode === 'stock_count' && Number(inv.stockCount || 0) <= 0) {
+          throw new Error(`Product "${inv.product?.name || 'Item'}" in combo "${combo.name}" is currently out of stock.`);
+        }
         const itemPrice = Number(inv.sellingPrice) || Number(inv.product?.mrp) || 0;
         comboRegularTotal += itemPrice;
         verifiedComboItems.push({
@@ -2707,6 +2742,12 @@ const computeTrustedTotal = async (shopId, items, coinsUsed) => {
     const inv = invByProductId[pid];
     if (!inv) throw new Error(`Product ${pid} not in shop inventory`);
     if (inv.inStock === false) throw new Error(`Product ${inv.product?.name || 'Item'} is currently out of stock.`);
+    if (shop.inventoryMode === 'stock_count' && Number(inv.stockCount || 0) < qty) {
+      const avail = Math.max(0, Number(inv.stockCount || 0));
+      throw new Error(avail <= 0
+        ? `Product ${inv.product?.name || 'Item'} is currently out of stock.`
+        : `Only ${avail} left for ${inv.product?.name || 'Item'}.`);
+    }
     const price = Number(inv.sellingPrice) || Number(inv.product?.mrp) || 0;
     itemTotal += price * qty;
     trustedItems.push({
@@ -3283,6 +3324,23 @@ app.patch("/orders/:id", requireShop, async (req, res) => {
       return res.status(400).json({
         error: "Cannot mark a Store Pickup order as Out for Delivery.",
       });
+    }
+
+    // Option B: Deduct stockCount the moment an order leaves 'Pending' (shop accepts).
+    if (order.status === 'Pending' && nextStatus !== 'Pending' && !order.stockDeducted) {
+      const stockClaim = await Order.updateOne(
+        { _id: order._id, status: 'Pending', stockDeducted: { $ne: true } },
+        { $set: { stockDeducted: true } }
+      );
+      if (stockClaim.modifiedCount === 1) {
+        try {
+          const { deductedEntries } = await adjustShopStockForItems(order.shopId, order.items, -1);
+          order.stockDeducted = true;
+          order.stockDeductedItems = deductedEntries;
+        } catch (stockErr) {
+          console.error('Order accept stock deduction failed:', stockErr.message);
+        }
+      }
     }
 
     // Final pickup → award loyalty coins (1 coin per ₹10 spent). Match both the
@@ -4572,6 +4630,16 @@ app.post("/orders/:id/respond-proposal", requireOrderParty, async (req, res) => 
         order.adjustedDelta = (order.adjustedDelta || 0) + delta;
         order.items = items;
         order.unreadCountShop = (order.unreadCountShop || 0) + 1;
+        if (order.stockDeducted && item.productId) {
+          try {
+            const { deductedEntries } = await adjustShopStockForItems(order.shopId, [{ productId: item.productId, qty: Number(item.qty) || 1 }], -1);
+            if (deductedEntries.length > 0) {
+              order.stockDeductedItems = [...(order.stockDeductedItems || []), ...deductedEntries];
+            }
+          } catch (stockErr) {
+            console.error('add_item stock deduct failed:', stockErr.message);
+          }
+        }
         await order.save();
 
         msg.proposal.status = 'accepted';
@@ -4596,9 +4664,11 @@ app.post("/orders/:id/respond-proposal", requireOrderParty, async (req, res) => 
         );
         if (targetIdx === -1) targetIdx = 0;
 
+        const origItemSnapshot = targetIdx >= 0 ? items[targetIdx] : msg.proposal.originalItem;
         const repl = msg.proposal.replacementItem;
         items[targetIdx] = {
           ...items[targetIdx],
+          productId: repl.productId || items[targetIdx].productId,
           name: repl.name,
           brand: repl.brand || '',
           price: repl.price,
@@ -4613,6 +4683,27 @@ app.post("/orders/:id/respond-proposal", requireOrderParty, async (req, res) => 
         order.adjustedDelta = (order.adjustedDelta || 0) + delta;
         order.items = items;
         order.unreadCountShop = (order.unreadCountShop || 0) + 1;
+        if (order.stockDeducted) {
+          try {
+            const origPid = origItemSnapshot?.productId ? String(origItemSnapshot.productId) : '';
+            const origQty = Number(origItemSnapshot?.qty) || 1;
+            const tracked = (order.stockDeductedItems || []).find(e => String(e.productId) === origPid);
+            if (tracked && tracked.qty > 0) {
+              const restoreQty = Math.min(tracked.qty, origQty);
+              await adjustShopStockForItems(order.shopId, [], +1, { exactEntries: [{ productId: origPid, qty: restoreQty }] });
+              tracked.qty = Math.max(0, Math.round((tracked.qty - restoreQty) * 1000) / 1000);
+              order.stockDeductedItems = (order.stockDeductedItems || []).filter(e => e.qty > 0);
+            }
+            if (repl.productId) {
+              const { deductedEntries } = await adjustShopStockForItems(order.shopId, [{ productId: repl.productId, qty: repl.qty || origQty }], -1);
+              if (deductedEntries.length > 0) {
+                order.stockDeductedItems = [...(order.stockDeductedItems || []), ...deductedEntries];
+              }
+            }
+          } catch (stockErr) {
+            console.error('replacement stock swap failed:', stockErr.message);
+          }
+        }
         await order.save();
 
         msg.proposal.status = 'accepted';
@@ -4660,6 +4751,7 @@ app.post("/orders/:id/respond-proposal", requireOrderParty, async (req, res) => 
         );
 
         let deductAmount = (Number(msg.proposal.originalItem.price) || 0) * (Number(msg.proposal.originalItem.qty) || 1);
+        const removedSnapshot = targetIdx !== -1 ? items[targetIdx] : msg.proposal.originalItem;
         if (targetIdx !== -1) {
           items.splice(targetIdx, 1);
         }
@@ -4668,6 +4760,20 @@ app.post("/orders/:id/respond-proposal", requireOrderParty, async (req, res) => 
         order.adjustedDelta = (order.adjustedDelta || 0) - deductAmount;
         order.items = items;
         order.unreadCountShop = (order.unreadCountShop || 0) + 1;
+        if (order.stockDeducted && removedSnapshot?.productId) {
+          try {
+            const remPid = String(removedSnapshot.productId);
+            const tracked = (order.stockDeductedItems || []).find(e => String(e.productId) === remPid);
+            if (tracked && tracked.qty > 0) {
+              const restoreQty = Math.min(tracked.qty, Number(removedSnapshot.qty) || 1);
+              await adjustShopStockForItems(order.shopId, [], +1, { exactEntries: [{ productId: remPid, qty: restoreQty }] });
+              tracked.qty = Math.max(0, Math.round((tracked.qty - restoreQty) * 1000) / 1000);
+              order.stockDeductedItems = (order.stockDeductedItems || []).filter(e => e.qty > 0);
+            }
+          } catch (stockErr) {
+            console.error('remove item stock restore failed:', stockErr.message);
+          }
+        }
         await order.save();
 
         msg.proposal.status = 'declined';
@@ -6252,7 +6358,7 @@ app.get("/shops/:id/menu/lean", async (req, res) => {
     }
 
     const promise = Shop.findById(sid)
-      .select('name isOpen acceptsPreOrders isAcceptingOrders shopImage operatingHours fullAddress pincode upiId rating totalReviews coinsRedeemEnabled coinsEarnEnabled deliveryEnabledByAdmin deliveryActive deliveryFee inventoryMode inventory.product inventory.sellingPrice inventory.inStock inventory.isFeatured inventory.featuredRank combos')
+      .select('name isOpen acceptsPreOrders isAcceptingOrders shopImage operatingHours fullAddress pincode upiId rating totalReviews coinsRedeemEnabled coinsEarnEnabled deliveryEnabledByAdmin deliveryActive deliveryFee inventoryMode inventory.product inventory.sellingPrice inventory.stockCount inventory.inStock inventory.isFeatured inventory.featuredRank combos')
       .populate({ path: 'inventory.product', select: SHOP_FEED_LEAN_PRODUCT_SELECT })
       .populate({ path: 'combos.productIds', select: SHOP_FEED_LEAN_PRODUCT_SELECT })
       .lean()
@@ -7398,11 +7504,117 @@ const settleKhataOrdersFIFO = async (shopId, cleanPhone, userId, paymentAmount) 
   }
 };
 
+const round3 = (n) => Math.round((Number(n) || 0) * 1000) / 1000;
+
+// Shared inventory stockCount adjuster for POS bills, Accepted online/parchi orders,
+// order proposals, and order cancellations.
+const adjustShopStockForItems = async (shopId, items = [], direction = -1, { incrementFulfilled = false, exactEntries = null } = {}) => {
+  const qtyByProductId = new Map();
+  if (Array.isArray(exactEntries) && exactEntries.length > 0) {
+    for (const entry of exactEntries) {
+      if (!entry?.productId) continue;
+      const pid = String(entry.productId);
+      const q = round3(entry.qty);
+      if (q > 0 && mongoose.Types.ObjectId.isValid(pid)) {
+        qtyByProductId.set(pid, round3((qtyByProductId.get(pid) || 0) + q));
+      }
+    }
+  } else {
+    for (const item of items || []) {
+      if (!item) continue;
+      const orderQty = Math.max(0.001, round3(item.qty || 1));
+      if (item.isCombo && Array.isArray(item.comboItems)) {
+        for (const ci of item.comboItems) {
+          const cpid = ci?.productId ? String(ci.productId) : '';
+          if (cpid && mongoose.Types.ObjectId.isValid(cpid)) {
+            qtyByProductId.set(cpid, round3((qtyByProductId.get(cpid) || 0) + orderQty));
+          }
+        }
+        continue;
+      }
+      if (item.isCustomItem || item.isCustomNote) continue;
+      const pid = item.productId ? String(item.productId) : '';
+      if (pid && mongoose.Types.ObjectId.isValid(pid)) {
+        qtyByProductId.set(pid, round3((qtyByProductId.get(pid) || 0) + orderQty));
+      }
+    }
+  }
+
+  const changedInventory = [];
+  const deductedEntries = [];
+  if (qtyByProductId.size === 0 && !incrementFulfilled) {
+    return { changedInventory, deductedEntries };
+  }
+
+  const shop = await Shop.findById(shopId);
+  if (!shop) return { changedInventory, deductedEntries };
+
+  let invModified = false;
+  if (Array.isArray(shop.inventory) && qtyByProductId.size > 0) {
+    const isStockMode = shop.inventoryMode === 'stock_count';
+    for (const [pid, qty] of qtyByProductId.entries()) {
+      const idx = shop.inventory.findIndex(inv => inv?.product && inv.product.toString() === pid);
+      if (idx === -1) continue;
+
+      const currentCount = Number(shop.inventory[idx].stockCount) || 0;
+      if (direction < 0) {
+        if (currentCount > 0) {
+          const nextCount = Math.max(0, round3(currentCount - qty));
+          const actualDeducted = round3(currentCount - nextCount);
+          shop.inventory[idx].stockCount = nextCount;
+          if (isStockMode && nextCount === 0) {
+            shop.inventory[idx].inStock = false;
+          }
+          invModified = true;
+          deductedEntries.push({ productId: pid, qty: actualDeducted });
+          changedInventory.push({
+            productId: pid,
+            stockCount: nextCount,
+            inStock: Boolean(shop.inventory[idx].inStock),
+          });
+        } else if (isStockMode && shop.inventory[idx].inStock !== false) {
+          shop.inventory[idx].inStock = false;
+          invModified = true;
+          changedInventory.push({ productId: pid, stockCount: 0, inStock: false });
+        }
+      } else if (direction > 0) {
+        const nextCount = round3(currentCount + qty);
+        shop.inventory[idx].stockCount = nextCount;
+        if (isStockMode && nextCount > 0) {
+          shop.inventory[idx].inStock = true;
+        }
+        invModified = true;
+        changedInventory.push({
+          productId: pid,
+          stockCount: nextCount,
+          inStock: Boolean(shop.inventory[idx].inStock),
+        });
+      }
+    }
+  }
+
+  if (incrementFulfilled) {
+    shop.totalOrdersFulfilled = (Number(shop.totalOrdersFulfilled) || 0) + 1;
+  }
+  if (invModified) shop.markModified('inventory');
+  if (invModified || incrementFulfilled) {
+    await shop.save();
+  }
+  if (invModified) {
+    invalidateShopLeanMenuCache(shopId);
+  }
+  return { changedInventory, deductedEntries };
+};
+
 const KHATA_LAUNCH_DATE = new Date('2026-11-01T00:00:00.000Z');
 
-// Idempotently backfill pre-existing KHATA POS orders created before KhataAccount existed
+// Idempotently backfill pre-existing KHATA POS orders created before KhataAccount existed.
+// Runs at most once per shop (tracked via shop.khataLegacySynced) so live POS & Khata routes stay fast.
 const syncLegacyKhataOrdersForShop = async (shopId) => {
   try {
+    const shopFlag = await Shop.findById(shopId).select('khataLegacySynced').lean();
+    if (shopFlag?.khataLegacySynced) return;
+
     const unsynced = await Order.find({
       shopId,
       paymentMethod: "KHATA",
@@ -7412,7 +7624,10 @@ const syncLegacyKhataOrdersForShop = async (shopId) => {
       .sort({ createdAt: 1 })
       .populate("userId", "name phone");
 
-    if (!unsynced.length) return;
+    if (!unsynced.length) {
+      await Shop.updateOne({ _id: shopId }, { $set: { khataLegacySynced: true } });
+      return;
+    }
 
     for (const order of unsynced) {
       const shortId = String(order._id).slice(-5).toUpperCase();
@@ -7504,6 +7719,7 @@ const syncLegacyKhataOrdersForShop = async (shopId) => {
       };
       await order.save();
     }
+    await Shop.updateOne({ _id: shopId }, { $set: { khataLegacySynced: true } });
   } catch (err) {
     console.error("syncLegacyKhataOrdersForShop error:", err.message);
   }
@@ -7643,9 +7859,7 @@ app.post("/shops/:shopId/pos-bills", requireShop, async (req, res) => {
         productId: pid || `pos_custom_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
         isCustomItem: Boolean(line.isCustomItem || !pid),
         name: String(line.name || "Counter Item").trim().slice(0, 160),
-        brand: String(line.brand || (pid ? "" : "Store Item")).trim().slice(0, 80),
         qnty: String(line.qnty || "1 unit").trim().slice(0, 40),
-        image: String(line.image || ""),
         emoji: String(line.emoji || "🛍️"),
         mrp: unitMrp,
         price: unitPrice,
@@ -7780,29 +7994,9 @@ app.post("/shops/:shopId/pos-bills", requireShop, async (req, res) => {
       }
     }
 
-    // Deduct stockCount for catalog items in shop inventory
-    const shop = await Shop.findById(req.params.shopId);
-    if (shop && Array.isArray(shop.inventory)) {
-      let invModified = false;
-      for (const item of verifiedItems) {
-        if (!item.productId || item.isCustomItem) continue;
-        const idx = shop.inventory.findIndex(inv => inv.product && inv.product.toString() === item.productId);
-        if (idx > -1) {
-          const currentCount = Number(shop.inventory[idx].stockCount) || 0;
-          if (currentCount > 0) {
-            const nextCount = Math.max(0, currentCount - item.qty);
-            shop.inventory[idx].stockCount = nextCount;
-            if (shop.inventoryMode === "stock_count" && nextCount === 0) {
-              shop.inventory[idx].inStock = false;
-            }
-            invModified = true;
-          }
-        }
-      }
-      shop.totalOrdersFulfilled = (Number(shop.totalOrdersFulfilled) || 0) + 1;
-      if (invModified) shop.markModified("inventory");
-      await shop.save();
-    }
+    // Deduct stockCount for catalog items in shop inventory & invalidate online menu cache
+    const { changedInventory: inventoryUpdates, deductedEntries: posDeductedEntries } =
+      await adjustShopStockForItems(req.params.shopId, verifiedItems, -1, { incrementFulfilled: true });
 
     const now = new Date();
     const orderPaymentStatus = khataAmount === 0
@@ -7823,6 +8017,8 @@ app.post("/shops/:shopId/pos-bills", requireShop, async (req, res) => {
       coinsUsed: actualCoinsUsed,
       coinsEarned: earnedCoins,
       coinsAwarded: true,
+      stockDeducted: posDeductedEntries.length > 0,
+      stockDeductedItems: posDeductedEntries,
       convertedToOnlineUser,
       paymentMethod,
       paymentStatus: orderPaymentStatus,
@@ -7926,8 +8122,6 @@ app.post("/shops/:shopId/pos-bills", requireShop, async (req, res) => {
       .populate("userId", "name phone coins")
       .populate("shopId", "name phone pincode fullAddress fssai gst upiId");
 
-    const updatedShop = await getPopulatedShop(req.params.shopId);
-
     res.json({
       success: true,
       order: populatedOrder,
@@ -7940,7 +8134,7 @@ app.post("/shops/:shopId/pos-bills", requireShop, async (req, res) => {
       convertedToOnlineUser,
       coinsEarned: earnedCoins,
       khataAccount: khataAccountDoc || null,
-      shop: updatedShop,
+      inventoryUpdates,
     });
   } catch (err) {
     console.error("POST /shops/:shopId/pos-bills error:", err);
@@ -7973,6 +8167,21 @@ app.get("/public/bill/:orderId", async (req, res) => {
       if (liveAcc) currentLiveKhataDue = round2(liveAcc.currentBalance);
     }
 
+    // Hydrate product thumbnails on-the-fly so slim POS bills still show images without storing URLs per bill
+    let hydratedItems = Array.isArray(order.items) ? order.items : [];
+    const missingImgPids = hydratedItems
+      .filter(it => it && !it.image && it.productId && mongoose.isValidObjectId(it.productId))
+      .map(it => it.productId);
+    if (missingImgPids.length > 0) {
+      const prodImgs = await MasterProduct.find({ _id: { $in: missingImgPids } }).select('image').lean();
+      const imgMap = new Map(prodImgs.map(p => [String(p._id), p.image || '']));
+      hydratedItems = hydratedItems.map(it =>
+        (!it.image && it.productId && imgMap.has(String(it.productId)))
+          ? { ...it, image: imgMap.get(String(it.productId)) }
+          : it
+      );
+    }
+
     res.json({
       _id: order._id,
       shortId: String(order._id).slice(-5).toUpperCase(),
@@ -8001,7 +8210,7 @@ app.get("/public/bill/:orderId", async (req, res) => {
       customerName: order.userId?.name || order.customerName || "Valued Customer",
       customerPhone: order.userId?.phone || order.customerPhone || "",
       customerCoinsBalance: Number(order.userId?.coins || 0),
-      items: order.items || [],
+      items: hydratedItems,
       mrpTotal: round2(order.mrpTotal),
       discountAmount: round2(order.discountAmount),
       savingsAmount: round2(order.savingsAmount),
@@ -10974,6 +11183,29 @@ async function cancelOrderWithRefund(order, opts) {
   if (order.paymentStatus === 'Paid' && order.paymentMethod === 'UPI') {
     refundSet['refund.pending'] = true;
     refundSet['refund.attemptedAt'] = new Date();
+  }
+
+  // Restore stockCount once if this order had already deducted stock (accepted online/parchi order)
+  if (order.stockDeducted && !order.stockRestored) {
+    const restoreClaim = await Order.updateOne(
+      { _id: order._id, stockDeducted: true, stockRestored: { $ne: true } },
+      { $set: { stockRestored: true } }
+    );
+    if (restoreClaim.modifiedCount === 1) {
+      try {
+        const shopIdObj = order.shopId?._id || order.shopId;
+        const exactEntries = Array.isArray(order.stockDeductedItems) && order.stockDeductedItems.length > 0
+          ? order.stockDeductedItems
+          : null;
+        if (exactEntries) {
+          await adjustShopStockForItems(shopIdObj, [], +1, { exactEntries });
+        } else {
+          await adjustShopStockForItems(shopIdObj, order.items, +1);
+        }
+      } catch (stockErr) {
+        console.error('[cancel] stock restore failed:', stockErr.message);
+      }
+    }
   }
 
   // Khata reversal: if the order was billed to Store Khata, auto-reverse the ledger debt
