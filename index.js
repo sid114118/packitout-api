@@ -215,6 +215,13 @@ mongoose.connect(MONGO_URI, {
     } catch (e) {
       console.error("⚠️ Notification.syncIndexes failed:", e.message);
     }
+    // 📒 Sync KhataTransaction indexes (includes partial unique clientMutationId)
+    try {
+      await mongoose.model("KhataTransaction").syncIndexes();
+      console.log("✅ KhataTransaction indexes in sync");
+    } catch (e) {
+      console.error("⚠️ KhataTransaction.syncIndexes failed:", e.message);
+    }
 
     // 🔫 One-time idempotent cleanup for the 12 known duplicate-barcode products (6 pairs)
     // and sync of MasterProduct Partial Unique Index on non-empty barcodes.
@@ -679,6 +686,7 @@ const orderSchema = new mongoose.Schema({
     }],
     default: [],
   },
+  clientBillId: { type: String, default: undefined },
   createdAt: { type: Date, default: Date.now }
 });
 orderSchema.index({ userId: 1, createdAt: -1 });
@@ -686,6 +694,13 @@ orderSchema.index({ shopId: 1, paymentMethod: 1, createdAt: 1 });
 orderSchema.index({ shopId: 1, createdAt: -1 });
 orderSchema.index({ assignedRiderId: 1, createdAt: -1 });
 orderSchema.index({ shopId: 1, upiTransactionId: 1 }, { sparse: true });
+orderSchema.index(
+  { shopId: 1, clientBillId: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { clientBillId: { $type: "string", $gt: "" } },
+  }
+);
 const Order = mongoose.model("Order", orderSchema);
 
 // 📒 STORE KHATA (UDHAAR / CREDIT LEDGER) SCHEMAS
@@ -723,11 +738,19 @@ const khataTransactionSchema = new mongoose.Schema({
   utrOrRef: { type: String, default: '' },
   note: { type: String, default: '' },
   createdBy: { type: String, enum: ['shop', 'user'], default: 'shop' },
+  clientMutationId: { type: String, default: undefined },
   createdAt: { type: Date, default: Date.now },
 });
 khataTransactionSchema.index({ khataAccountId: 1, createdAt: -1 });
 khataTransactionSchema.index({ shopId: 1, verificationStatus: 1, createdAt: -1 });
 khataTransactionSchema.index({ orderId: 1 });
+khataTransactionSchema.index(
+  { shopId: 1, clientMutationId: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { clientMutationId: { $type: "string", $gt: "" } },
+  }
+);
 const KhataTransaction = mongoose.model("KhataTransaction", khataTransactionSchema);
 
 // 💬 In-App WhatsApp-Style "Shop Chat & Quick Replacement" Message Schema
@@ -2402,8 +2425,8 @@ app.get("/parchis/user/:userId/all", requireUser, async (req, res) => {
     const shopIds = [...new Set(list.map(p => String(p.shopId || '')).filter(id => mongoose.Types.ObjectId.isValid(id)))];
     const shops = shopIds.length > 0
       ? await Shop.find({ _id: { $in: shopIds } })
-          .select('name pincode serviceablePincodes location deliveryEnabledByAdmin deliveryActive deliveryMinOrder deliveryFee deliveryMaxDistanceKm deliveryEstimatedMins')
-          .lean()
+        .select('name pincode serviceablePincodes location deliveryEnabledByAdmin deliveryActive deliveryMinOrder deliveryFee deliveryMaxDistanceKm deliveryEstimatedMins')
+        .lean()
       : [];
     const shopMap = new Map(shops.map(s => [String(s._id), s]));
     res.json(list.map(p => ({ ...p, shopDelivery: shopMap.get(String(p.shopId || '')) || null })));
@@ -6899,7 +6922,7 @@ app.post("/shops/:shopId/inventory", requireShop, async (req, res) => {
     if (req.shop._id.toString() !== req.params.shopId) {
       return res.status(403).json({ error: "Cannot edit another shop's inventory" });
     }
-    const { productId, sellingPrice, inStock, isFeatured, featuredRank } = req.body;
+    const { productId, sellingPrice, inStock, isFeatured, featuredRank, stockCount } = req.body;
     if (!productId || !mongoose.isValidObjectId(productId)) {
       return res.status(400).json({ error: "Valid productId required." });
     }
@@ -6910,12 +6933,42 @@ app.post("/shops/:shopId/inventory", requireShop, async (req, res) => {
         return res.status(400).json({ error: "sellingPrice must be a non-negative number." });
       }
     }
+    let stockCountVal;
+    if (stockCount !== undefined && stockCount !== null && stockCount !== '') {
+      const parsedStock = round3(Number(stockCount));
+      if (!Number.isFinite(parsedStock) || parsedStock < 0) {
+        return res.status(400).json({ error: "stockCount must be a non-negative number." });
+      }
+      stockCountVal = parsedStock;
+    }
+
     const shop = await Shop.findById(req.params.shopId);
+    if (!shop) return res.status(404).json({ error: "Shop not found." });
+    const isStockMode = shop.inventoryMode === 'stock_count';
     const existingIndex = shop.inventory.findIndex(item => item.product && item.product.toString() === productId);
+    let resolvedInStock = inStock !== undefined ? Boolean(inStock) : undefined;
+    let resolvedStockCount = stockCountVal;
+
     if (existingIndex > -1) {
+      const existingItem = shop.inventory[existingIndex];
       const updateData = {};
       if (priceVal !== undefined) updateData[`inventory.${existingIndex}.sellingPrice`] = priceVal;
-      if (inStock !== undefined) updateData[`inventory.${existingIndex}.inStock`] = Boolean(inStock);
+      if (stockCountVal !== undefined) {
+        updateData[`inventory.${existingIndex}.stockCount`] = stockCountVal;
+        if (isStockMode && stockCountVal === 0) {
+          resolvedInStock = false;
+        } else if (isStockMode && stockCountVal > 0 && inStock === undefined) {
+          resolvedInStock = true;
+        }
+      }
+      if (resolvedInStock !== undefined) {
+        updateData[`inventory.${existingIndex}.inStock`] = resolvedInStock;
+      } else {
+        resolvedInStock = Boolean(existingItem.inStock);
+      }
+      if (resolvedStockCount === undefined) {
+        resolvedStockCount = Number(existingItem.stockCount) || 0;
+      }
       if (isFeatured !== undefined) updateData[`inventory.${existingIndex}.isFeatured`] = Boolean(isFeatured);
       if (featuredRank !== undefined) updateData[`inventory.${existingIndex}.featuredRank`] = Number(featuredRank);
       await Shop.updateOne({ _id: req.params.shopId }, { $set: updateData });
@@ -6923,7 +6976,24 @@ app.post("/shops/:shopId/inventory", requireShop, async (req, res) => {
       if (priceVal === undefined) {
         return res.status(400).json({ error: "sellingPrice required when adding a new inventory item." });
       }
-      await Shop.updateOne({ _id: req.params.shopId }, { $push: { inventory: { product: productId, sellingPrice: priceVal, inStock: true, isFeatured: Boolean(isFeatured), featuredRank: featuredRank !== undefined ? Number(featuredRank) : 999 } } });
+      const initStock = stockCountVal !== undefined ? stockCountVal : 0;
+      const initInStock = isStockMode && stockCountVal !== undefined
+        ? (stockCountVal > 0)
+        : (inStock !== undefined ? Boolean(inStock) : true);
+      resolvedInStock = initInStock;
+      resolvedStockCount = initStock;
+      await Shop.updateOne({ _id: req.params.shopId }, {
+        $push: {
+          inventory: {
+            product: productId,
+            sellingPrice: priceVal,
+            stockCount: initStock,
+            inStock: initInStock,
+            isFeatured: Boolean(isFeatured),
+            featuredRank: featuredRank !== undefined ? Number(featuredRank) : 999,
+          }
+        }
+      });
     }
     // ⚡ FIX #5 — Return instant confirmation instead of re-populating 5,800+ items.
     // Re-joining all products took 75s and froze the entire server on every click!
@@ -6932,7 +7002,8 @@ app.post("/shops/:shopId/inventory", requireShop, async (req, res) => {
       success: true,
       productId,
       sellingPrice: priceVal,
-      inStock: inStock !== undefined ? Boolean(inStock) : true,
+      stockCount: resolvedStockCount,
+      inStock: resolvedInStock !== undefined ? resolvedInStock : true,
       isFeatured: isFeatured !== undefined ? Boolean(isFeatured) : false,
       featuredRank: featuredRank !== undefined ? Number(featuredRank) : undefined,
     });
@@ -7818,13 +7889,41 @@ app.get("/shops/:shopId/pos-customer/:phone", requireShop, async (req, res) => {
 });
 
 // 2. Create Walk-in Counter POS Bill (Cash / UPI / Full or Split Khata) + Customer Converter
+// Idempotent via optional clientBillId so offline queue retries never double-bill.
 app.post("/shops/:shopId/pos-bills", requireShop, async (req, res) => {
+  const clientBillId = String(req.body?.clientBillId || "").trim().slice(0, 80);
   try {
     if (req.shop._id.toString() !== req.params.shopId) {
       return res.status(403).json({ error: "Cannot create POS bills for another shop" });
     }
     if (!req.shop.canUseCounterPos) {
       return res.status(403).json({ error: "Counter POS feature is not enabled for your shop. Ask Admin to enable it." });
+    }
+
+    if (clientBillId) {
+      const existingOrder = await Order.findOne({ shopId: req.shop._id, clientBillId })
+        .populate("userId", "name phone coins")
+        .populate("shopId", "name phone pincode fullAddress fssai gst upiId");
+      if (existingOrder) {
+        const existingKhata = existingOrder.customerPhone
+          ? await KhataAccount.findOne({ shopId: req.shop._id, customerPhone: existingOrder.customerPhone }).lean()
+          : null;
+        return res.json({
+          success: true,
+          duplicate: true,
+          order: existingOrder,
+          customer: existingOrder.userId ? {
+            _id: existingOrder.userId._id,
+            name: existingOrder.userId.name,
+            phone: existingOrder.userId.phone,
+            coins: existingOrder.userId.coins,
+          } : null,
+          convertedToOnlineUser: Boolean(existingOrder.convertedToOnlineUser),
+          coinsEarned: Number(existingOrder.coinsEarned || 0),
+          khataAccount: existingKhata || null,
+          inventoryUpdates: [],
+        });
+      }
     }
 
     const rawItems = Array.isArray(req.body?.items) ? req.body.items : [];
@@ -7998,13 +8097,21 @@ app.post("/shops/:shopId/pos-bills", requireShop, async (req, res) => {
     const { changedInventory: inventoryUpdates, deductedEntries: posDeductedEntries } =
       await adjustShopStockForItems(req.params.shopId, verifiedItems, -1, { incrementFulfilled: true });
 
-    const now = new Date();
+    let now = new Date();
+    if (req.body?.clientCreatedAt) {
+      const parsedClientDt = new Date(req.body.clientCreatedAt);
+      const t = parsedClientDt.getTime();
+      if (!Number.isNaN(t) && t <= Date.now() + 5 * 60 * 1000 && t >= Date.now() - 365 * 24 * 60 * 60 * 1000) {
+        now = parsedClientDt;
+      }
+    }
     const orderPaymentStatus = khataAmount === 0
       ? "Paid"
       : (paidAmount > 0 ? "PartiallyPaid" : "Unpaid");
 
     const posOrder = await Order.create({
       orderSource: "POS",
+      ...(clientBillId ? { clientBillId } : {}),
       userId: customerUser ? customerUser._id : null,
       shopId: req.shop._id,
       customerName: customerUser?.name || cleanName || "Walk-in Customer",
@@ -8137,8 +8244,111 @@ app.post("/shops/:shopId/pos-bills", requireShop, async (req, res) => {
       inventoryUpdates,
     });
   } catch (err) {
+    if (err && err.code === 11000 && clientBillId) {
+      try {
+        const existingOrder = await Order.findOne({ shopId: req.shop._id, clientBillId })
+          .populate("userId", "name phone coins")
+          .populate("shopId", "name phone pincode fullAddress fssai gst upiId");
+        if (existingOrder) {
+          return res.json({
+            success: true,
+            duplicate: true,
+            order: existingOrder,
+            convertedToOnlineUser: Boolean(existingOrder.convertedToOnlineUser),
+            coinsEarned: Number(existingOrder.coinsEarned || 0),
+            khataAccount: null,
+            inventoryUpdates: [],
+          });
+        }
+      } catch { /* fall through to 500 */ }
+    }
     console.error("POST /shops/:shopId/pos-bills error:", err);
     res.status(500).json({ error: err.message || "Failed to create POS bill" });
+  }
+});
+
+// 2b. Slim POS Sync Bootstrap / Delta Endpoint for Local-First IndexedDB
+app.get("/shops/:shopId/pos-sync", requireShop, async (req, res) => {
+  try {
+    if (req.shop._id.toString() !== req.params.shopId) {
+      return res.status(403).json({ error: "Not your shop" });
+    }
+
+    await syncLegacyKhataOrdersForShop(req.params.shopId);
+
+    const sinceRaw = req.query?.since ? new Date(String(req.query.since)) : null;
+    const hasSince = Boolean(sinceRaw && !Number.isNaN(sinceRaw.getTime()));
+
+    const billQuery = {
+      shopId: req.params.shopId,
+      orderSource: "POS",
+      ...(hasSince ? { createdAt: { $gte: sinceRaw } } : {}),
+    };
+
+    const [shopDoc, khataAccounts, recentPosBills] = await Promise.all([
+      Shop.findById(req.params.shopId)
+        .select('name phone pincode fullAddress fssai gst upiId inventoryMode canUseCounterPos canUseBarcodeScanner coinsRedeemEnabled coinsEarnEnabled inventory.product inventory.sellingPrice inventory.stockCount inventory.inStock')
+        .populate('inventory.product', 'name brand category qnty mrp emoji image barcode searchTags')
+        .lean(),
+      KhataAccount.find({ shopId: req.params.shopId })
+        .select('_id customerPhone customerName currentBalance totalCreditGiven totalSettled creditLimit lastTransactionAt')
+        .lean(),
+      Order.find(billQuery)
+        .populate('userId', 'name phone coins')
+        .populate('shopId', 'name phone pincode fullAddress fssai gst upiId')
+        .sort({ createdAt: -1 })
+        .limit(hasSince ? 120 : 60)
+        .lean(),
+    ]);
+
+    if (!shopDoc) {
+      return res.status(404).json({ error: "Shop not found" });
+    }
+
+    const inventory = (shopDoc.inventory || [])
+      .filter(inv => inv && inv.product && inv.product._id)
+      .map(inv => {
+        const p = inv.product;
+        return {
+          productId: String(p._id),
+          name: p.name || '',
+          brand: p.brand || '',
+          category: p.category || '',
+          qnty: p.qnty || '',
+          mrp: Number(p.mrp) || 0,
+          emoji: p.emoji || '🛒',
+          image: p.image || '',
+          barcode: p.barcode || '',
+          searchTags: Array.isArray(p.searchTags) ? p.searchTags.slice(0, 8) : [],
+          sellingPrice: Number(inv.sellingPrice ?? p.mrp ?? 0),
+          stockCount: Number(inv.stockCount) || 0,
+          inStock: inv.inStock !== false,
+        };
+      });
+
+    res.json({
+      serverTime: new Date().toISOString(),
+      shopMeta: {
+        _id: shopDoc._id,
+        name: shopDoc.name,
+        phone: shopDoc.phone,
+        pincode: shopDoc.pincode,
+        fullAddress: shopDoc.fullAddress,
+        fssai: shopDoc.fssai,
+        gst: shopDoc.gst,
+        upiId: shopDoc.upiId,
+        inventoryMode: shopDoc.inventoryMode || 'manual',
+        canUseCounterPos: Boolean(shopDoc.canUseCounterPos),
+        canUseBarcodeScanner: Boolean(shopDoc.canUseBarcodeScanner),
+        coinsRedeemEnabled: shopDoc.coinsRedeemEnabled !== false,
+        coinsEarnEnabled: shopDoc.coinsEarnEnabled !== false,
+      },
+      inventory,
+      khataAccounts,
+      recentPosBills,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
   }
 });
 
@@ -8190,13 +8400,13 @@ app.get("/public/bill/:orderId", async (req, res) => {
       deliveryFee: round2(order.deliveryFee),
       deliveryAddress: order.fulfillmentType === "DELIVERY" && order.deliveryAddress
         ? {
-            label: order.deliveryAddress.label || "",
-            line1: order.deliveryAddress.line1 || "",
-            line2: order.deliveryAddress.line2 || "",
-            landmark: order.deliveryAddress.landmark || "",
-            pincode: order.deliveryAddress.pincode || "",
-            phone: order.deliveryAddress.phone || "",
-          }
+          label: order.deliveryAddress.label || "",
+          line1: order.deliveryAddress.line1 || "",
+          line2: order.deliveryAddress.line2 || "",
+          landmark: order.deliveryAddress.landmark || "",
+          pincode: order.deliveryAddress.pincode || "",
+          phone: order.deliveryAddress.phone || "",
+        }
         : null,
       status: order.status,
       paymentMethod: order.paymentMethod,
@@ -8449,10 +8659,20 @@ app.get("/shops/:shopId/khata/:accountId", requireShop, async (req, res) => {
 });
 
 // Shopkeeper: Collect / record a Cash or UPI Khata payment ("Jama")
+// Idempotent via optional clientMutationId for offline queue retries.
 app.post("/shops/:shopId/khata/record-payment", requireShop, async (req, res) => {
+  const clientMutationId = String(req.body?.clientMutationId || "").trim().slice(0, 80);
   try {
     if (req.shop._id.toString() !== req.params.shopId) {
       return res.status(403).json({ error: "Not your shop" });
+    }
+
+    if (clientMutationId) {
+      const existingTx = await KhataTransaction.findOne({ shopId: req.shop._id, clientMutationId }).lean();
+      if (existingTx) {
+        const existingAcc = await KhataAccount.findById(existingTx.khataAccountId).lean();
+        return res.json({ success: true, duplicate: true, account: existingAcc, transaction: existingTx });
+      }
     }
 
     const { accountId, phone, amount, mode = "CASH", note = "" } = req.body || {};
@@ -8504,6 +8724,7 @@ app.post("/shops/:shopId/khata/record-payment", requireShop, async (req, res) =>
       verificationStatus: "Confirmed",
       note: String(note || "").trim().slice(0, 160) || `Khata Payment Received (${payMode})`,
       createdBy: "shop",
+      ...(clientMutationId ? { clientMutationId } : {}),
       createdAt: now,
     });
 
@@ -8534,6 +8755,15 @@ app.post("/shops/:shopId/khata/record-payment", requireShop, async (req, res) =>
 
     res.json({ success: true, account, transaction: tx });
   } catch (err) {
+    if (err && err.code === 11000 && clientMutationId) {
+      try {
+        const existingTx = await KhataTransaction.findOne({ shopId: req.shop._id, clientMutationId }).lean();
+        if (existingTx) {
+          const existingAcc = await KhataAccount.findById(existingTx.khataAccountId).lean();
+          return res.json({ success: true, duplicate: true, account: existingAcc, transaction: existingTx });
+        }
+      } catch { /* fall through */ }
+    }
     res.status(500).json({ error: err.message });
   }
 });
@@ -8637,6 +8867,15 @@ app.post("/shops/:shopId/khata/manual-credit", requireShop, async (req, res) => 
 
     res.json({ success: true, account, transaction: tx });
   } catch (err) {
+    if (err && err.code === 11000 && clientMutationId) {
+      try {
+        const existingTx = await KhataTransaction.findOne({ shopId: req.shop._id, clientMutationId }).lean();
+        if (existingTx) {
+          const existingAcc = await KhataAccount.findById(existingTx.khataAccountId).lean();
+          return res.json({ success: true, duplicate: true, account: existingAcc, transaction: existingTx });
+        }
+      } catch { /* fall through */ }
+    }
     res.status(500).json({ error: err.message });
   }
 });
@@ -8719,6 +8958,15 @@ app.post("/shops/:shopId/khata/transactions/:txId/verify", requireShop, async (r
 
     res.json({ success: true, account, transaction: tx });
   } catch (err) {
+    if (err && err.code === 11000 && clientMutationId) {
+      try {
+        const existingTx = await KhataTransaction.findOne({ shopId: req.shop._id, clientMutationId }).lean();
+        if (existingTx) {
+          const existingAcc = await KhataAccount.findById(existingTx.khataAccountId).lean();
+          return res.json({ success: true, duplicate: true, account: existingAcc, transaction: existingTx });
+        }
+      } catch { /* fall through */ }
+    }
     res.status(500).json({ error: err.message });
   }
 });
