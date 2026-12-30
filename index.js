@@ -318,6 +318,7 @@ const shopSchema = new mongoose.Schema({
   inventory: [{
     product: { type: mongoose.Schema.Types.ObjectId, ref: 'MasterProduct' },
     sellingPrice: Number,
+    purchasePrice: { type: Number, default: 0 },
     stockCount: { type: Number, default: 0 },
     inStock: { type: Boolean, default: true },
     isFeatured: { type: Boolean, default: false },
@@ -328,6 +329,44 @@ const shopSchema = new mongoose.Schema({
       offerPrice: { type: Number, default: 0 }
     }
   }],
+  localBarcodeCatalog: {
+    type: [{
+      barcode: { type: String, required: true, trim: true },
+      name: { type: String, required: true, trim: true },
+      brand: { type: String, default: '', trim: true },
+      category: { type: String, default: '', trim: true },
+      qnty: { type: String, default: '1 unit', trim: true },
+      mrp: { type: Number, default: 0 },
+      sellingPrice: { type: Number, default: 0 },
+      purchasePrice: { type: Number, default: 0 },
+      stockCount: { type: Number, default: 0 },
+      inStock: { type: Boolean, default: true },
+      emoji: { type: String, default: '🛒' },
+      createdAt: { type: Date, default: Date.now },
+    }],
+    default: [],
+  },
+  posInvoiceConfig: {
+    prefix: { type: String, default: 'INV', trim: true },
+    fyCode: { type: String, default: '' },
+    nextSeq: { type: Number, default: 1 },
+  },
+  ownerPosPinHash: { type: String, default: '', select: false },
+  posStaff: {
+    type: [{
+      name: { type: String, required: true, trim: true },
+      role: { type: String, enum: ['MANAGER', 'CASHIER'], default: 'CASHIER' },
+      pinHash: { type: String, default: '', select: false },
+      maxDiscountAmount: { type: Number, default: 100 },
+      canEditPrice: { type: Boolean, default: false },
+      canVoidOrReturn: { type: Boolean, default: false },
+      canViewProfit: { type: Boolean, default: false },
+      canCloseRegister: { type: Boolean, default: false },
+      isActive: { type: Boolean, default: true },
+      createdAt: { type: Date, default: Date.now },
+    }],
+    default: [],
+  },
   // 🔐 Session tokens issued at login. Array so the shopkeeper can be logged
   // in on multiple devices; each device's token is independent.
   sessionTokens: {
@@ -687,6 +726,30 @@ const orderSchema = new mongoose.Schema({
     default: [],
   },
   clientBillId: { type: String, default: undefined },
+  invoiceNumber: { type: String, default: '' },
+  cashierName: { type: String, default: '' },
+  cashierId: { type: String, default: '' },
+  totalCost: { type: Number, default: 0 },
+  costedRevenue: { type: Number, default: 0 },
+  posReturn: {
+    status: { type: String, enum: ['none', 'partial', 'full', 'void'], default: 'none' },
+    returnedAmount: { type: Number, default: 0 },
+    refundMode: { type: String, enum: ['NONE', 'CASH', 'UPI', 'KHATA_ADJUST'], default: 'NONE' },
+    reason: { type: String, default: '' },
+    returnedAt: { type: Date, default: null },
+    clientMutationId: { type: String, default: '' },
+    returnedItems: {
+      type: [{
+        productId: String,
+        name: String,
+        qty: Number,
+        unitPrice: Number,
+        refundAmount: Number,
+        _id: false,
+      }],
+      default: [],
+    },
+  },
   createdAt: { type: Date, default: Date.now }
 });
 orderSchema.index({ userId: 1, createdAt: -1 });
@@ -694,6 +757,7 @@ orderSchema.index({ shopId: 1, paymentMethod: 1, createdAt: 1 });
 orderSchema.index({ shopId: 1, createdAt: -1 });
 orderSchema.index({ assignedRiderId: 1, createdAt: -1 });
 orderSchema.index({ shopId: 1, upiTransactionId: 1 }, { sparse: true });
+orderSchema.index({ shopId: 1, invoiceNumber: 1 }, { sparse: true });
 orderSchema.index(
   { shopId: 1, clientBillId: 1 },
   {
@@ -728,7 +792,7 @@ const khataTransactionSchema = new mongoose.Schema({
   shopId: { type: mongoose.Schema.Types.ObjectId, ref: 'Shop', required: true, index: true },
   userId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null, index: true },
   customerPhone: { type: String, required: true },
-  type: { type: String, enum: ['CREDIT_BILL', 'MANUAL_CREDIT', 'PAYMENT_CASH', 'PAYMENT_UPI'], required: true },
+  type: { type: String, enum: ['CREDIT_BILL', 'MANUAL_CREDIT', 'PAYMENT_CASH', 'PAYMENT_UPI', 'RETURN_CREDIT'], required: true },
   amount: { type: Number, required: true },
   balanceBefore: { type: Number, default: 0 },
   balanceAfter: { type: Number, default: 0 },
@@ -752,6 +816,122 @@ khataTransactionSchema.index(
   }
 );
 const KhataTransaction = mongoose.model("KhataTransaction", khataTransactionSchema);
+
+// 🧮 DAY-CLOSE CASH REGISTER (Z-REPORT) & PETTY EXPENSES SCHEMA
+const cashRegisterSessionSchema = new mongoose.Schema({
+  shopId: { type: mongoose.Schema.Types.ObjectId, ref: 'Shop', required: true, index: true },
+  dateKey: { type: String, required: true }, // IST YYYY-MM-DD
+  status: { type: String, enum: ['OPEN', 'CLOSED'], default: 'OPEN' },
+  openingCash: { type: Number, default: 0 },
+  openedAt: { type: Date, default: Date.now },
+  openedByCashier: { type: String, default: 'Owner' },
+  closedAt: { type: Date, default: null },
+  closedByCashier: { type: String, default: '' },
+  actualClosingCash: { type: Number, default: null },
+  expectedCash: { type: Number, default: 0 },
+  cashVariance: { type: Number, default: 0 },
+  notes: { type: String, default: '' },
+  expenses: {
+    type: [{
+      title: { type: String, required: true, trim: true },
+      category: { type: String, default: 'Misc', trim: true },
+      amount: { type: Number, required: true },
+      paymentMode: { type: String, enum: ['CASH', 'UPI'], default: 'CASH' },
+      createdByCashier: { type: String, default: 'Owner' },
+      clientMutationId: { type: String, default: '' },
+      createdAt: { type: Date, default: Date.now },
+    }],
+    default: [],
+  },
+  closingSummary: {
+    type: mongoose.Schema.Types.Mixed,
+    default: null,
+  },
+}, { timestamps: true });
+cashRegisterSessionSchema.index({ shopId: 1, dateKey: 1 }, { unique: true });
+const CashRegisterSession = mongoose.model("CashRegisterSession", cashRegisterSessionSchema);
+
+function hashPosPin(shopId, pin) {
+  const clean = String(pin || '').trim();
+  if (!clean) return '';
+  return crypto.createHash('sha256').update(`${String(shopId)}::pos_pin::${clean}`).digest('hex');
+}
+
+function getIstDateObj(date = new Date()) {
+  const ms = new Date(date).getTime() + (5.5 * 60 * 60 * 1000);
+  return new Date(ms);
+}
+
+function getIstDateKey(date = new Date()) {
+  const ist = getIstDateObj(date);
+  const y = ist.getUTCFullYear();
+  const m = String(ist.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(ist.getUTCDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+function getIstDateKeyBounds(dateKey) {
+  const clean = /^\d{4}-\d{2}-\d{2}$/.test(String(dateKey || '')) ? String(dateKey) : getIstDateKey();
+  const start = new Date(`${clean}T00:00:00.000+05:30`);
+  const end = new Date(`${clean}T23:59:59.999+05:30`);
+  return { dateKey: clean, start, end };
+}
+
+function getIndianFyCode(date = new Date()) {
+  const ist = getIstDateObj(date);
+  const year = ist.getUTCFullYear();
+  const month = ist.getUTCMonth(); // 0=Jan .. 3=Apr
+  const fyStart = month >= 3 ? year : year - 1;
+  return `${String(fyStart).slice(-2)}-${String(fyStart + 1).slice(-2)}`;
+}
+
+async function allocateNextPosInvoiceNumber(shopId, billDate = new Date()) {
+  const fyCode = getIndianFyCode(billDate);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const bumped = await Shop.findOneAndUpdate(
+      { _id: shopId, 'posInvoiceConfig.fyCode': fyCode },
+      { $inc: { 'posInvoiceConfig.nextSeq': 1 } },
+      { new: false, select: 'posInvoiceConfig' }
+    ).lean();
+
+    if (bumped) {
+      const prefix = String(bumped.posInvoiceConfig?.prefix || 'INV').trim() || 'INV';
+      const seq = Math.max(1, Number(bumped.posInvoiceConfig?.nextSeq || 1));
+      return `${prefix}/${fyCode}/${String(seq).padStart(4, '0')}`;
+    }
+
+    const shopMeta = await Shop.findById(shopId).select('posInvoiceConfig').lean();
+    const prefix = String(shopMeta?.posInvoiceConfig?.prefix || 'INV').trim() || 'INV';
+    const rolled = await Shop.findOneAndUpdate(
+      { _id: shopId, 'posInvoiceConfig.fyCode': { $ne: fyCode } },
+      { $set: { 'posInvoiceConfig.prefix': prefix, 'posInvoiceConfig.fyCode': fyCode, 'posInvoiceConfig.nextSeq': 2 } },
+      { new: false, select: '_id' }
+    ).lean();
+
+    if (rolled) {
+      return `${prefix}/${fyCode}/0001`;
+    }
+  }
+  return `INV/${fyCode}/${String(Date.now()).slice(-4)}`;
+}
+
+async function getTodayKhataCollectionsForShop(shopId, dateKey) {
+  const { start, end } = getIstDateKeyBounds(dateKey);
+  const txs = await KhataTransaction.find({
+    shopId,
+    type: { $in: ['PAYMENT_CASH', 'PAYMENT_UPI'] },
+    verificationStatus: 'Confirmed',
+    createdAt: { $gte: start, $lte: end },
+  }).select('type amount').lean();
+
+  let cash = 0;
+  let upi = 0;
+  for (const t of txs) {
+    if (t.type === 'PAYMENT_CASH') cash = round2(cash + (Number(t.amount) || 0));
+    else if (t.type === 'PAYMENT_UPI') upi = round2(upi + (Number(t.amount) || 0));
+  }
+  return { cash, upi };
+}
 
 // 💬 In-App WhatsApp-Style "Shop Chat & Quick Replacement" Message Schema
 const orderMessageSchema = new mongoose.Schema({
@@ -6922,7 +7102,7 @@ app.post("/shops/:shopId/inventory", requireShop, async (req, res) => {
     if (req.shop._id.toString() !== req.params.shopId) {
       return res.status(403).json({ error: "Cannot edit another shop's inventory" });
     }
-    const { productId, sellingPrice, inStock, isFeatured, featuredRank, stockCount } = req.body;
+    const { productId, sellingPrice, purchasePrice, inStock, isFeatured, featuredRank, stockCount } = req.body;
     if (!productId || !mongoose.isValidObjectId(productId)) {
       return res.status(400).json({ error: "Valid productId required." });
     }
@@ -6932,6 +7112,14 @@ app.post("/shops/:shopId/inventory", requireShop, async (req, res) => {
       if (!Number.isFinite(priceVal) || priceVal < 0) {
         return res.status(400).json({ error: "sellingPrice must be a non-negative number." });
       }
+    }
+    let costVal;
+    if (purchasePrice !== undefined && purchasePrice !== null && purchasePrice !== '') {
+      const parsedCost = round2(Number(purchasePrice));
+      if (!Number.isFinite(parsedCost) || parsedCost < 0) {
+        return res.status(400).json({ error: "purchasePrice must be a non-negative number." });
+      }
+      costVal = parsedCost;
     }
     let stockCountVal;
     if (stockCount !== undefined && stockCount !== null && stockCount !== '') {
@@ -6953,6 +7141,7 @@ app.post("/shops/:shopId/inventory", requireShop, async (req, res) => {
       const existingItem = shop.inventory[existingIndex];
       const updateData = {};
       if (priceVal !== undefined) updateData[`inventory.${existingIndex}.sellingPrice`] = priceVal;
+      if (costVal !== undefined) updateData[`inventory.${existingIndex}.purchasePrice`] = costVal;
       if (stockCountVal !== undefined) {
         updateData[`inventory.${existingIndex}.stockCount`] = stockCountVal;
         if (isStockMode && stockCountVal === 0) {
@@ -6987,6 +7176,7 @@ app.post("/shops/:shopId/inventory", requireShop, async (req, res) => {
           inventory: {
             product: productId,
             sellingPrice: priceVal,
+            purchasePrice: costVal !== undefined ? costVal : 0,
             stockCount: initStock,
             inStock: initInStock,
             isFeatured: Boolean(isFeatured),
@@ -7002,6 +7192,7 @@ app.post("/shops/:shopId/inventory", requireShop, async (req, res) => {
       success: true,
       productId,
       sellingPrice: priceVal,
+      ...(costVal !== undefined ? { purchasePrice: costVal } : {}),
       stockCount: resolvedStockCount,
       inStock: resolvedInStock !== undefined ? resolvedInStock : true,
       isFeatured: isFeatured !== undefined ? Boolean(isFeatured) : false,
@@ -7150,7 +7341,7 @@ app.get("/shops/:shopId/barcode-lookup", requireShop, async (req, res) => {
         .select(SHOP_PRODUCT_POPULATE_SELECT)
         .lean(),
       Shop.findById(req.params.shopId)
-        .select('inventory.product inventory.sellingPrice inventory.inStock inventory.stockCount inventory.isFeatured inventory.featuredRank')
+        .select('inventory.product inventory.sellingPrice inventory.inStock inventory.stockCount inventory.isFeatured inventory.featuredRank localBarcodeCatalog')
         .lean(),
     ]);
 
@@ -7177,6 +7368,36 @@ app.get("/shops/:shopId/barcode-lookup", requireShop, async (req, res) => {
         barcode: cleanCode,
         masterItem: matches[0],
         invItem: null,
+      });
+    }
+
+    const localMatch = (shop?.localBarcodeCatalog || []).find(
+      lb => String(lb?.barcode || '').trim().toLowerCase() === cleanCode.toLowerCase()
+    );
+    if (localMatch) {
+      const prodShape = {
+        _id: String(localMatch._id),
+        name: localMatch.name,
+        brand: localMatch.brand || '',
+        category: localMatch.category || '',
+        qnty: localMatch.qnty || '1 unit',
+        mrp: Number(localMatch.mrp || localMatch.sellingPrice || 0),
+        emoji: localMatch.emoji || '🛒',
+        image: '',
+        barcode: localMatch.barcode,
+        isLocalBarcodeItem: true,
+      };
+      return res.json({
+        status: 'in_shop',
+        barcode: cleanCode,
+        masterItem: prodShape,
+        invItem: {
+          product: prodShape,
+          sellingPrice: Number(localMatch.sellingPrice || localMatch.mrp || 0),
+          stockCount: Number(localMatch.stockCount || 0),
+          inStock: localMatch.inStock !== false,
+          isLocalBarcodeItem: true,
+        },
       });
     }
 
@@ -7621,45 +7842,84 @@ const adjustShopStockForItems = async (shopId, items = [], direction = -1, { inc
   if (!shop) return { changedInventory, deductedEntries };
 
   let invModified = false;
-  if (Array.isArray(shop.inventory) && qtyByProductId.size > 0) {
+  let localModified = false;
+  if (qtyByProductId.size > 0) {
     const isStockMode = shop.inventoryMode === 'stock_count';
     for (const [pid, qty] of qtyByProductId.entries()) {
-      const idx = shop.inventory.findIndex(inv => inv?.product && inv.product.toString() === pid);
-      if (idx === -1) continue;
-
-      const currentCount = Number(shop.inventory[idx].stockCount) || 0;
-      if (direction < 0) {
-        if (currentCount > 0) {
-          const nextCount = Math.max(0, round3(currentCount - qty));
-          const actualDeducted = round3(currentCount - nextCount);
-          shop.inventory[idx].stockCount = nextCount;
-          if (isStockMode && nextCount === 0) {
+      const idx = Array.isArray(shop.inventory)
+        ? shop.inventory.findIndex(inv => inv?.product && inv.product.toString() === pid)
+        : -1;
+      if (idx > -1) {
+        const currentCount = Number(shop.inventory[idx].stockCount) || 0;
+        if (direction < 0) {
+          if (currentCount > 0) {
+            const nextCount = Math.max(0, round3(currentCount - qty));
+            const actualDeducted = round3(currentCount - nextCount);
+            shop.inventory[idx].stockCount = nextCount;
+            if (isStockMode && nextCount === 0) {
+              shop.inventory[idx].inStock = false;
+            }
+            invModified = true;
+            deductedEntries.push({ productId: pid, qty: actualDeducted });
+            changedInventory.push({
+              productId: pid,
+              stockCount: nextCount,
+              inStock: Boolean(shop.inventory[idx].inStock),
+            });
+          } else if (isStockMode && shop.inventory[idx].inStock !== false) {
             shop.inventory[idx].inStock = false;
+            invModified = true;
+            changedInventory.push({ productId: pid, stockCount: 0, inStock: false });
+          }
+        } else if (direction > 0) {
+          const nextCount = round3(currentCount + qty);
+          shop.inventory[idx].stockCount = nextCount;
+          if (isStockMode && nextCount > 0) {
+            shop.inventory[idx].inStock = true;
           }
           invModified = true;
-          deductedEntries.push({ productId: pid, qty: actualDeducted });
           changedInventory.push({
             productId: pid,
             stockCount: nextCount,
             inStock: Boolean(shop.inventory[idx].inStock),
           });
-        } else if (isStockMode && shop.inventory[idx].inStock !== false) {
-          shop.inventory[idx].inStock = false;
-          invModified = true;
-          changedInventory.push({ productId: pid, stockCount: 0, inStock: false });
         }
-      } else if (direction > 0) {
-        const nextCount = round3(currentCount + qty);
-        shop.inventory[idx].stockCount = nextCount;
-        if (isStockMode && nextCount > 0) {
-          shop.inventory[idx].inStock = true;
+        continue;
+      }
+
+      // Check shop.localBarcodeCatalog for learned local items
+      const localIdx = Array.isArray(shop.localBarcodeCatalog)
+        ? shop.localBarcodeCatalog.findIndex(lb => lb?._id && lb._id.toString() === pid)
+        : -1;
+      if (localIdx > -1) {
+        const currentCount = Number(shop.localBarcodeCatalog[localIdx].stockCount) || 0;
+        if (direction < 0 && currentCount > 0) {
+          const nextCount = Math.max(0, round3(currentCount - qty));
+          const actualDeducted = round3(currentCount - nextCount);
+          shop.localBarcodeCatalog[localIdx].stockCount = nextCount;
+          if (isStockMode && nextCount === 0) {
+            shop.localBarcodeCatalog[localIdx].inStock = false;
+          }
+          localModified = true;
+          deductedEntries.push({ productId: pid, qty: actualDeducted });
+          changedInventory.push({
+            productId: pid,
+            stockCount: nextCount,
+            inStock: shop.localBarcodeCatalog[localIdx].inStock !== false,
+          });
+        } else if (direction > 0) {
+          const nextCount = round3(currentCount + qty);
+          shop.localBarcodeCatalog[localIdx].stockCount = nextCount;
+          if (isStockMode && nextCount > 0) {
+            shop.localBarcodeCatalog[localIdx].inStock = true;
+          }
+          localModified = true;
+          changedInventory.push({
+            productId: pid,
+            stockCount: nextCount,
+            inStock: shop.localBarcodeCatalog[localIdx].inStock !== false,
+          });
         }
-        invModified = true;
-        changedInventory.push({
-          productId: pid,
-          stockCount: nextCount,
-          inStock: Boolean(shop.inventory[idx].inStock),
-        });
       }
     }
   }
@@ -7668,7 +7928,8 @@ const adjustShopStockForItems = async (shopId, items = [], direction = -1, { inc
     shop.totalOrdersFulfilled = (Number(shop.totalOrdersFulfilled) || 0) + 1;
   }
   if (invModified) shop.markModified('inventory');
-  if (invModified || incrementFulfilled) {
+  if (localModified) shop.markModified('localBarcodeCatalog');
+  if (invModified || localModified || incrementFulfilled) {
     await shop.save();
   }
   if (invModified) {
@@ -7938,9 +8199,29 @@ app.post("/shops/:shopId/pos-bills", requireShop, async (req, res) => {
     const hasValidPhone = validatePhone(rawPhone);
     const cleanPhone = hasValidPhone ? rawPhone : "";
     const cleanName = String(req.body?.customerName || "").trim().slice(0, 80);
+    const cashierName = String(req.body?.cashierName || "Owner").trim().slice(0, 60) || "Owner";
+    const cashierId = String(req.body?.cashierId || "owner").trim().slice(0, 60) || "owner";
+
+    // Build fast costPrice lookup from shop's inventory & localBarcodeCatalog
+    const costLookup = new Map();
+    const shopCostDoc = await Shop.findById(req.params.shopId)
+      .select('inventory.product inventory.purchasePrice localBarcodeCatalog._id localBarcodeCatalog.purchasePrice')
+      .lean();
+    for (const inv of (shopCostDoc?.inventory || [])) {
+      if (inv?.product && Number(inv.purchasePrice) > 0) {
+        costLookup.set(String(inv.product), round2(inv.purchasePrice));
+      }
+    }
+    for (const lb of (shopCostDoc?.localBarcodeCatalog || [])) {
+      if (lb?._id && Number(lb.purchasePrice) > 0) {
+        costLookup.set(String(lb._id), round2(lb.purchasePrice));
+      }
+    }
 
     let mrpTotal = 0;
     let itemSubtotal = 0;
+    let rawTotalCost = 0;
+    let rawCostedRevenue = 0;
     const verifiedItems = [];
 
     for (const line of rawItems) {
@@ -7950,19 +8231,30 @@ app.post("/shops/:shopId/pos-bills", requireShop, async (req, res) => {
       const unitPrice = Math.max(0, round2(Number(line.price ?? line.sellingPrice ?? line.mrp ?? 0)));
       const unitMrp = Math.max(unitPrice, round2(Number(line.mrp ?? unitPrice)));
       const pid = line.productId && mongoose.isValidObjectId(line.productId) ? String(line.productId) : null;
+      const reqCost = Number(line.costPrice ?? line.purchasePrice ?? 0);
+      const resolvedCost = (Number.isFinite(reqCost) && reqCost > 0)
+        ? round2(reqCost)
+        : (pid && costLookup.has(pid) ? costLookup.get(pid) : 0);
 
       mrpTotal += round2(unitMrp * qty);
       itemSubtotal += round2(unitPrice * qty);
+      if (resolvedCost > 0) {
+        rawTotalCost = round2(rawTotalCost + round2(resolvedCost * qty));
+        rawCostedRevenue = round2(rawCostedRevenue + round2(unitPrice * qty));
+      }
 
       verifiedItems.push({
         productId: pid || `pos_custom_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
         isCustomItem: Boolean(line.isCustomItem || !pid),
+        isLocalBarcodeItem: Boolean(line.isLocalBarcodeItem),
+        barcode: line.barcode ? String(line.barcode).trim() : '',
         name: String(line.name || "Counter Item").trim().slice(0, 160),
         qnty: String(line.qnty || "1 unit").trim().slice(0, 40),
         emoji: String(line.emoji || "🛍️"),
         mrp: unitMrp,
         price: unitPrice,
         sellingPrice: unitPrice,
+        costPrice: resolvedCost,
         qty,
       });
     }
@@ -8109,9 +8401,18 @@ app.post("/shops/:shopId/pos-bills", requireShop, async (req, res) => {
       ? "Paid"
       : (paidAmount > 0 ? "PartiallyPaid" : "Unpaid");
 
+    const invoiceNumber = await allocateNextPosInvoiceNumber(req.shop._id, now);
+    const discountRatio = itemSubtotal > 0 ? Math.max(0, Math.min(1, finalTotal / itemSubtotal)) : 1;
+    const adjustedCostedRevenue = round2(rawCostedRevenue * discountRatio);
+
     const posOrder = await Order.create({
       orderSource: "POS",
       ...(clientBillId ? { clientBillId } : {}),
+      invoiceNumber,
+      cashierName,
+      cashierId,
+      totalCost: rawTotalCost,
+      costedRevenue: adjustedCostedRevenue,
       userId: customerUser ? customerUser._id : null,
       shopId: req.shop._id,
       customerName: customerUser?.name || cleanName || "Walk-in Customer",
@@ -8285,9 +8586,12 @@ app.get("/shops/:shopId/pos-sync", requireShop, async (req, res) => {
       ...(hasSince ? { createdAt: { $gte: sinceRaw } } : {}),
     };
 
-    const [shopDoc, khataAccounts, recentPosBills] = await Promise.all([
+    const todayDateKey = getIstDateKey();
+
+    const [shopDoc, khataAccounts, recentPosBills, todayRegister, todayKhataCollections] = await Promise.all([
       Shop.findById(req.params.shopId)
-        .select('name phone pincode fullAddress fssai gst upiId inventoryMode canUseCounterPos canUseBarcodeScanner coinsRedeemEnabled coinsEarnEnabled inventory.product inventory.sellingPrice inventory.stockCount inventory.inStock')
+        .select('name phone pincode fullAddress fssai gst upiId inventoryMode canUseCounterPos canUseBarcodeScanner coinsRedeemEnabled coinsEarnEnabled posInvoiceConfig +ownerPosPinHash posStaff inventory.product inventory.sellingPrice inventory.purchasePrice inventory.stockCount inventory.inStock localBarcodeCatalog')
+        .select('+posStaff.pinHash')
         .populate('inventory.product', 'name brand category qnty mrp emoji image barcode searchTags')
         .lean(),
       KhataAccount.find({ shopId: req.params.shopId })
@@ -8299,6 +8603,8 @@ app.get("/shops/:shopId/pos-sync", requireShop, async (req, res) => {
         .sort({ createdAt: -1 })
         .limit(hasSince ? 120 : 60)
         .lean(),
+      CashRegisterSession.findOne({ shopId: req.params.shopId, dateKey: todayDateKey }).lean(),
+      getTodayKhataCollectionsForShop(req.params.shopId, todayDateKey),
     ]);
 
     if (!shopDoc) {
@@ -8321,13 +8627,36 @@ app.get("/shops/:shopId/pos-sync", requireShop, async (req, res) => {
           barcode: p.barcode || '',
           searchTags: Array.isArray(p.searchTags) ? p.searchTags.slice(0, 8) : [],
           sellingPrice: Number(inv.sellingPrice ?? p.mrp ?? 0),
+          purchasePrice: Number(inv.purchasePrice) || 0,
           stockCount: Number(inv.stockCount) || 0,
           inStock: inv.inStock !== false,
         };
       });
 
+    for (const lb of (shopDoc.localBarcodeCatalog || [])) {
+      if (!lb?._id || !lb?.barcode) continue;
+      inventory.push({
+        productId: String(lb._id),
+        name: lb.name || '',
+        brand: lb.brand || '',
+        category: lb.category || '',
+        qnty: lb.qnty || '1 unit',
+        mrp: Number(lb.mrp || lb.sellingPrice || 0),
+        emoji: lb.emoji || '🛒',
+        image: '',
+        barcode: lb.barcode,
+        searchTags: [],
+        sellingPrice: Number(lb.sellingPrice ?? lb.mrp ?? 0),
+        purchasePrice: Number(lb.purchasePrice) || 0,
+        stockCount: Number(lb.stockCount) || 0,
+        inStock: lb.inStock !== false,
+        isLocalBarcodeItem: true,
+      });
+    }
+
     res.json({
       serverTime: new Date().toISOString(),
+      todayDateKey,
       shopMeta: {
         _id: shopDoc._id,
         name: shopDoc.name,
@@ -8342,13 +8671,464 @@ app.get("/shops/:shopId/pos-sync", requireShop, async (req, res) => {
         canUseBarcodeScanner: Boolean(shopDoc.canUseBarcodeScanner),
         coinsRedeemEnabled: shopDoc.coinsRedeemEnabled !== false,
         coinsEarnEnabled: shopDoc.coinsEarnEnabled !== false,
+        posInvoiceConfig: shopDoc.posInvoiceConfig || { prefix: 'INV', fyCode: getIndianFyCode(), nextSeq: 1 },
+        ownerPinSet: Boolean(shopDoc.ownerPosPinHash),
+        ownerPosPinHash: shopDoc.ownerPosPinHash || '',
+        posStaff: (shopDoc.posStaff || []).map(s => ({
+          _id: String(s._id),
+          name: s.name,
+          role: s.role || 'CASHIER',
+          pinHash: s.pinHash || '',
+          hasPin: Boolean(s.pinHash),
+          maxDiscountAmount: Number(s.maxDiscountAmount ?? 100),
+          canEditPrice: Boolean(s.canEditPrice),
+          canVoidOrReturn: Boolean(s.canVoidOrReturn),
+          canViewProfit: Boolean(s.canViewProfit),
+          canCloseRegister: Boolean(s.canCloseRegister),
+          isActive: s.isActive !== false,
+        })),
       },
+      todayRegister: todayRegister || null,
+      todayKhataCollections,
       inventory,
       khataAccounts,
       recentPosBills,
     });
   } catch (err) {
     res.status(500).json({ error: err.message });
+  }
+});
+
+// 2c. "Learn-As-You-Bill": Save an unrecognized barcode scanned at POS into shop inventory
+app.post("/shops/:shopId/pos-learn-item", requireShop, async (req, res) => {
+  try {
+    if (req.shop._id.toString() !== req.params.shopId) {
+      return res.status(403).json({ error: "Not your shop" });
+    }
+    const cleanBarcode = String(req.body?.barcode || "").trim();
+    const cleanName = String(req.body?.name || "").trim().slice(0, 140);
+    const cleanQnty = String(req.body?.qnty || "1 unit").trim().slice(0, 40);
+    const cleanBrand = String(req.body?.brand || "").trim().slice(0, 80);
+    const cleanCategory = String(req.body?.category || "Grocery").trim().slice(0, 60);
+    const sellVal = round2(Number(req.body?.sellingPrice));
+    const costRaw = Number(req.body?.purchasePrice);
+    const costVal = (Number.isFinite(costRaw) && costRaw >= 0) ? round2(costRaw) : 0;
+    const mrpRaw = Number(req.body?.mrp);
+    const mrpVal = (Number.isFinite(mrpRaw) && mrpRaw > 0) ? Math.max(sellVal, round2(mrpRaw)) : sellVal;
+    const stockVal = Math.max(0, round3(Number(req.body?.stockCount) || 0));
+    const submitToAdmin = req.body?.submitToAdmin !== false;
+
+    if (!cleanBarcode || cleanBarcode.length < 3) {
+      return res.status(400).json({ error: "Valid barcode is required." });
+    }
+    if (!cleanName) {
+      return res.status(400).json({ error: "Product name is required." });
+    }
+    if (!Number.isFinite(sellVal) || sellVal <= 0) {
+      return res.status(400).json({ error: "Valid selling price (> ₹0) is required." });
+    }
+
+    const shop = await Shop.findById(req.params.shopId);
+    if (!shop) return res.status(404).json({ error: "Shop not found." });
+
+    // 1. Check if barcode already exists in global MasterProduct
+    let masterProd = await MasterProduct.findOne({ barcode: cleanBarcode });
+    let mode = 'master_linked';
+
+    if (!masterProd && shop.canAddMasterProducts) {
+      masterProd = await MasterProduct.create({
+        name: cleanName,
+        brand: cleanBrand,
+        category: cleanCategory,
+        qnty: cleanQnty,
+        mrp: mrpVal,
+        barcode: cleanBarcode,
+        emoji: '🛒',
+      });
+      invalidateMasterCatalogCache();
+      mode = 'master_created';
+    }
+
+    if (masterProd) {
+      const pid = masterProd._id.toString();
+      const idx = (shop.inventory || []).findIndex(i => i?.product && i.product.toString() === pid);
+      const isStockMode = shop.inventoryMode === 'stock_count';
+      const inStock = isStockMode ? (stockVal > 0 || idx === -1) : true;
+
+      if (idx > -1) {
+        shop.inventory[idx].sellingPrice = sellVal;
+        if (costVal > 0 || req.body?.purchasePrice !== undefined) shop.inventory[idx].purchasePrice = costVal;
+        if (req.body?.stockCount !== undefined) {
+          shop.inventory[idx].stockCount = stockVal;
+          if (isStockMode) shop.inventory[idx].inStock = stockVal > 0;
+        }
+      } else {
+        shop.inventory.unshift({
+          product: masterProd._id,
+          sellingPrice: sellVal,
+          purchasePrice: costVal,
+          stockCount: stockVal,
+          inStock,
+          isFeatured: false,
+          featuredRank: 999,
+        });
+      }
+      shop.markModified('inventory');
+      await shop.save();
+      invalidateShopLeanMenuCache(req.params.shopId);
+
+      const savedInv = shop.inventory.find(i => i?.product && i.product.toString() === pid);
+      return res.json({
+        success: true,
+        mode,
+        item: {
+          productId: pid,
+          name: masterProd.name,
+          brand: masterProd.brand || '',
+          category: masterProd.category || '',
+          qnty: masterProd.qnty || '1 unit',
+          mrp: Number(masterProd.mrp || mrpVal),
+          emoji: masterProd.emoji || '🛒',
+          image: masterProd.image || '',
+          barcode: masterProd.barcode,
+          sellingPrice: sellVal,
+          purchasePrice: Number(savedInv?.purchasePrice || 0),
+          stockCount: Number(savedInv?.stockCount || 0),
+          inStock: savedInv?.inStock !== false,
+          isLocalBarcodeItem: false,
+        },
+      });
+    }
+
+    // 2. Otherwise save into Shop's own localBarcodeCatalog (remembered immediately in POS!)
+    if (!Array.isArray(shop.localBarcodeCatalog)) shop.localBarcodeCatalog = [];
+    const existingIdx = shop.localBarcodeCatalog.findIndex(
+      lb => String(lb?.barcode || '').trim().toLowerCase() === cleanBarcode.toLowerCase()
+    );
+    const isStockMode = shop.inventoryMode === 'stock_count';
+    if (existingIdx > -1) {
+      shop.localBarcodeCatalog[existingIdx].name = cleanName;
+      shop.localBarcodeCatalog[existingIdx].brand = cleanBrand;
+      shop.localBarcodeCatalog[existingIdx].category = cleanCategory;
+      shop.localBarcodeCatalog[existingIdx].qnty = cleanQnty;
+      shop.localBarcodeCatalog[existingIdx].mrp = mrpVal;
+      shop.localBarcodeCatalog[existingIdx].sellingPrice = sellVal;
+      if (costVal > 0 || req.body?.purchasePrice !== undefined) shop.localBarcodeCatalog[existingIdx].purchasePrice = costVal;
+      if (req.body?.stockCount !== undefined) {
+        shop.localBarcodeCatalog[existingIdx].stockCount = stockVal;
+        if (isStockMode) shop.localBarcodeCatalog[existingIdx].inStock = stockVal > 0;
+      }
+    } else {
+      shop.localBarcodeCatalog.unshift({
+        barcode: cleanBarcode,
+        name: cleanName,
+        brand: cleanBrand,
+        category: cleanCategory,
+        qnty: cleanQnty,
+        mrp: mrpVal,
+        sellingPrice: sellVal,
+        purchasePrice: costVal,
+        stockCount: stockVal,
+        inStock: isStockMode ? (stockVal > 0 || req.body?.stockCount === undefined) : true,
+        emoji: '🛒',
+      });
+    }
+    shop.markModified('localBarcodeCatalog');
+    await shop.save();
+
+    const savedLocal = shop.localBarcodeCatalog.find(
+      lb => String(lb?.barcode || '').trim().toLowerCase() === cleanBarcode.toLowerCase()
+    );
+
+    // Optionally also forward to Admin Catalog Requests if permitted & not already pending
+    if (submitToAdmin && shop.canRequestCatalogItems !== false) {
+      try {
+        const pendingExists = await ShopCatalogRequest.exists({
+          shopId: shop._id,
+          barcode: cleanBarcode,
+          status: 'Pending',
+        });
+        if (!pendingExists) {
+          await ShopCatalogRequest.create({
+            shopId: shop._id,
+            name: cleanName,
+            brand: cleanBrand,
+            category: cleanCategory,
+            mrp: mrpVal,
+            qnty: cleanQnty,
+            barcode: cleanBarcode,
+            emoji: '🛒',
+            notes: 'Auto-submitted via POS Learn-As-You-Bill',
+            status: 'Pending',
+          });
+        }
+      } catch { /* non-fatal */ }
+    }
+
+    return res.json({
+      success: true,
+      mode: 'shop_local',
+      item: {
+        productId: String(savedLocal._id),
+        name: savedLocal.name,
+        brand: savedLocal.brand || '',
+        category: savedLocal.category || '',
+        qnty: savedLocal.qnty || '1 unit',
+        mrp: Number(savedLocal.mrp || mrpVal),
+        emoji: savedLocal.emoji || '🛒',
+        image: '',
+        barcode: savedLocal.barcode,
+        sellingPrice: Number(savedLocal.sellingPrice || sellVal),
+        purchasePrice: Number(savedLocal.purchasePrice || 0),
+        stockCount: Number(savedLocal.stockCount || 0),
+        inStock: savedLocal.inStock !== false,
+        isLocalBarcodeItem: true,
+      },
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 2d. Sales Return / Void / Exchange for Counter POS Bills
+app.post("/shops/:shopId/pos-bills/:orderId/return", requireShop, async (req, res) => {
+  try {
+    if (req.shop._id.toString() !== req.params.shopId) {
+      return res.status(403).json({ error: "Not your shop" });
+    }
+
+    const rawId = String(req.params.orderId || "").trim();
+    const orderQuery = mongoose.isValidObjectId(rawId)
+      ? { _id: rawId, shopId: req.shop._id }
+      : { clientBillId: rawId, shopId: req.shop._id };
+
+    const order = await Order.findOne(orderQuery);
+    if (!order) return res.status(404).json({ error: "Bill not found." });
+    if (order.orderSource !== "POS") {
+      return res.status(400).json({ error: "Only Counter POS bills can use POS return." });
+    }
+
+    const clientMutationId = String(req.body?.clientMutationId || "").trim().slice(0, 80);
+    if (clientMutationId && order.posReturn?.clientMutationId === clientMutationId) {
+      const populatedExisting = await Order.findById(order._id)
+        .populate("userId", "name phone coins")
+        .populate("shopId", "name phone pincode fullAddress fssai gst upiId");
+      return res.json({ success: true, duplicate: true, order: populatedExisting, inventoryUpdates: [] });
+    }
+
+    if (order.posReturn?.status === 'void' || order.posReturn?.status === 'full' || /void|cancel/i.test(order.status || '')) {
+      return res.status(400).json({ error: "This bill has already been fully returned or voided." });
+    }
+
+    const returnType = String(req.body?.returnType || "partial").toLowerCase() === "void" ? "void" : "partial";
+    const reqRefundMode = String(req.body?.refundMode || "CASH").toUpperCase();
+    const refundMode = ["CASH", "UPI", "KHATA_ADJUST"].includes(reqRefundMode) ? reqRefundMode : "CASH";
+    const reason = String(req.body?.reason || "").trim().slice(0, 160);
+    const orderItems = Array.isArray(order.items) ? order.items : [];
+    const prevReturnedAmt = round2(order.posReturn?.returnedAmount || 0);
+    const maxRemainingRefund = Math.max(0, round2((Number(order.totalAmount) || 0) - prevReturnedAmt));
+
+    if (maxRemainingRefund <= 0) {
+      return res.status(400).json({ error: "Nothing remaining to return on this bill." });
+    }
+
+    // Track already returned qtys by productId+name
+    const prevQtyMap = new Map();
+    for (const ri of (order.posReturn?.returnedItems || [])) {
+      const k = `${ri.productId || ''}::${ri.name || ''}`;
+      prevQtyMap.set(k, round3((prevQtyMap.get(k) || 0) + (Number(ri.qty) || 0)));
+    }
+
+    const restoreStockList = [];
+    const newReturnedItems = [];
+    let computedRefund = 0;
+
+    if (returnType === "void") {
+      computedRefund = maxRemainingRefund;
+      for (const it of orderItems) {
+        const k = `${it.productId || ''}::${it.name || ''}`;
+        const already = prevQtyMap.get(k) || 0;
+        const origQty = Number(it.qty) || 1;
+        const remQty = Math.max(0, round3(origQty - already));
+        if (remQty > 0) {
+          const unitPrice = round2(Number(it.price ?? it.sellingPrice ?? 0));
+          restoreStockList.push({
+            productId: it.productId,
+            isCustomItem: it.isCustomItem,
+            isCustomNote: it.isCustomNote,
+            qty: remQty,
+          });
+          newReturnedItems.push({
+            productId: String(it.productId || ''),
+            name: String(it.name || 'Item'),
+            qty: remQty,
+            unitPrice,
+            refundAmount: round2(unitPrice * remQty),
+          });
+        }
+      }
+    } else {
+      const reqItems = Array.isArray(req.body?.items) ? req.body.items : [];
+      if (reqItems.length === 0) {
+        return res.status(400).json({ error: "Select at least one item quantity to return." });
+      }
+      for (const reqLine of reqItems) {
+        const idx = Number.isInteger(reqLine?.rowIndex)
+          ? reqLine.rowIndex
+          : orderItems.findIndex(it => String(it.productId || '') === String(reqLine?.productId || ''));
+        if (idx < 0 || idx >= orderItems.length) continue;
+
+        const orig = orderItems[idx];
+        const k = `${orig.productId || ''}::${orig.name || ''}`;
+        const already = prevQtyMap.get(k) || 0;
+        const origQty = Number(orig.qty) || 1;
+        const maxQty = Math.max(0, round3(origQty - already));
+        const rQty = Math.min(maxQty, Math.max(0, round3(Number(reqLine?.returnQty) || 0)));
+        if (rQty <= 0) continue;
+
+        prevQtyMap.set(k, round3(already + rQty));
+        const unitPrice = round2(Number(orig.price ?? orig.sellingPrice ?? 0));
+        const lineRefund = round2(unitPrice * rQty);
+        computedRefund = round2(computedRefund + lineRefund);
+
+        restoreStockList.push({
+          productId: orig.productId,
+          isCustomItem: orig.isCustomItem,
+          isCustomNote: orig.isCustomNote,
+          qty: rQty,
+        });
+        newReturnedItems.push({
+          productId: String(orig.productId || ''),
+          name: String(orig.name || 'Item'),
+          qty: rQty,
+          unitPrice,
+          refundAmount: lineRefund,
+        });
+      }
+
+      if (newReturnedItems.length === 0) {
+        return res.status(400).json({ error: "No eligible item quantities selected for return." });
+      }
+
+      // Scale down proportionally if bill had discount so total returned never exceeds actual paid total
+      const grossItemSubtotal = orderItems.reduce(
+        (s, it) => s + round2((Number(it.price ?? it.sellingPrice ?? 0)) * (Number(it.qty) || 1)),
+        0
+      );
+      if (grossItemSubtotal > 0 && Number(order.totalAmount || 0) < grossItemSubtotal) {
+        const ratio = Number(order.totalAmount || 0) / grossItemSubtotal;
+        computedRefund = round2(computedRefund * ratio);
+      }
+      computedRefund = Math.min(maxRemainingRefund, computedRefund);
+    }
+
+    // 1. Restore stockCount for returned catalog/local items & invalidate online menu cache
+    const { changedInventory: inventoryUpdates } = await adjustShopStockForItems(
+      req.shop._id,
+      restoreStockList,
+      +1
+    );
+
+    const now = new Date();
+    const shortId = String(order._id).slice(-5).toUpperCase();
+    const totalReturnedNow = round2(prevReturnedAmt + computedRefund);
+    const isFullReturn = returnType === 'void' || totalReturnedNow >= round2(Number(order.totalAmount || 0) - 0.01);
+
+    // 2. Reverse / adjust Khata if requested or if this was a Khata bill with pending debt
+    let khataAccountDoc = null;
+    const cleanPhone = cleanIndianPhone(order.customerPhone || order.userId?.phone);
+    if ((refundMode === 'KHATA_ADJUST' || order.paymentMethod === 'KHATA') && cleanPhone && computedRefund > 0) {
+      khataAccountDoc = await KhataAccount.findOne({ shopId: req.shop._id, customerPhone: cleanPhone });
+      if (khataAccountDoc && round2(khataAccountDoc.currentBalance) > 0) {
+        const maxKhataReversible = order.paymentMethod === 'KHATA'
+          ? Math.min(
+            round2(khataAccountDoc.currentBalance),
+            Math.max(0, round2((Number(order.khataAmount) || 0) - (Number(order.khataSettledAmount) || 0)))
+          )
+          : round2(khataAccountDoc.currentBalance);
+        const adjustAmt = Math.min(computedRefund, maxKhataReversible > 0 ? maxKhataReversible : round2(khataAccountDoc.currentBalance));
+        if (adjustAmt > 0) {
+          const prevBal = round2(khataAccountDoc.currentBalance);
+          const newBal = Math.max(0, round2(prevBal - adjustAmt));
+          khataAccountDoc.currentBalance = newBal;
+          khataAccountDoc.totalSettled = round2(khataAccountDoc.totalSettled + adjustAmt);
+          khataAccountDoc.lastTransactionAt = now;
+          await khataAccountDoc.save();
+
+          await KhataTransaction.create({
+            khataAccountId: khataAccountDoc._id,
+            shopId: req.shop._id,
+            userId: khataAccountDoc.userId || order.userId || null,
+            customerPhone: cleanPhone,
+            type: 'RETURN_CREDIT',
+            amount: adjustAmt,
+            balanceBefore: prevBal,
+            balanceAfter: newBal,
+            orderId: order._id,
+            paymentMode: 'KHATA',
+            verificationStatus: 'Confirmed',
+            note: `${returnType === 'void' ? 'Voided' : 'Returned'} Bill #${shortId}${reason ? ` (${reason})` : ''}`,
+            createdBy: 'shop',
+            createdAt: now,
+          });
+          if (order.paymentMethod === 'KHATA') {
+            order.khataSettledAmount = round2((Number(order.khataSettledAmount) || 0) + adjustAmt);
+            if (order.khataSettledAmount >= Number(order.khataAmount || 0)) {
+              order.paymentStatus = 'Paid';
+            }
+          }
+          notifyShopSSE(String(req.shop._id), 'refresh_khata');
+          if (khataAccountDoc.userId) {
+            notifyUserSSE(String(khataAccountDoc.userId), 'refresh_khata');
+          }
+        }
+      }
+    }
+
+    // 3. Persist return metadata on Order & reverse cost/profit if tracked
+    if (returnType === 'void' || isFullReturn) {
+      order.totalCost = 0;
+      order.costedRevenue = 0;
+    } else if (Number(order.totalCost) > 0 && Number(order.totalAmount) > 0) {
+      const remainingFraction = Math.max(0, 1 - (computedRefund / Number(order.totalAmount)));
+      order.totalCost = round2(Number(order.totalCost) * remainingFraction);
+      order.costedRevenue = round2(Number(order.costedRevenue || 0) * remainingFraction);
+    }
+
+    order.posReturn = {
+      status: returnType === 'void' ? 'void' : (isFullReturn ? 'full' : 'partial'),
+      returnedAmount: totalReturnedNow,
+      refundMode,
+      reason,
+      returnedAt: now,
+      clientMutationId,
+      returnedItems: [...(order.posReturn?.returnedItems || []), ...newReturnedItems],
+    };
+
+    if (returnType === 'void') {
+      order.status = 'Voided ❌';
+      order.statusHistory = [...(order.statusHistory || []), { status: `Voided ❌ (-₹${computedRefund})`, at: now }];
+    } else {
+      order.statusHistory = [...(order.statusHistory || []), { status: `Returned ↩️ (-₹${computedRefund})`, at: now }];
+    }
+
+    await order.save();
+    notifyShopSSE(String(req.shop._id), 'refresh_orders');
+
+    const populatedOrder = await Order.findById(order._id)
+      .populate("userId", "name phone coins")
+      .populate("shopId", "name phone pincode fullAddress fssai gst upiId");
+
+    res.json({
+      success: true,
+      returnedNow: computedRefund,
+      order: populatedOrder,
+      khataAccount: khataAccountDoc,
+      inventoryUpdates,
+    });
+  } catch (err) {
+    console.error("POS bill return error:", err);
+    res.status(500).json({ error: err.message || "Failed to process return" });
   }
 });
 
@@ -8392,9 +9172,18 @@ app.get("/public/bill/:orderId", async (req, res) => {
       );
     }
 
+    // Sanitize internal shop costPrice before returning public bill JSON
+    const publicItems = hydratedItems.map(it => {
+      if (!it || typeof it !== 'object') return it;
+      const { costPrice, purchasePrice, ...rest } = it;
+      return rest;
+    });
+
     res.json({
       _id: order._id,
-      shortId: String(order._id).slice(-5).toUpperCase(),
+      shortId: order.invoiceNumber || String(order._id).slice(-5).toUpperCase(),
+      invoiceNumber: order.invoiceNumber || '',
+      cashierName: order.cashierName || '',
       orderSource: order.orderSource || "ONLINE",
       fulfillmentType: order.fulfillmentType || "PICKUP",
       deliveryFee: round2(order.deliveryFee),
@@ -8420,7 +9209,7 @@ app.get("/public/bill/:orderId", async (req, res) => {
       customerName: order.userId?.name || order.customerName || "Valued Customer",
       customerPhone: order.userId?.phone || order.customerPhone || "",
       customerCoinsBalance: Number(order.userId?.coins || 0),
-      items: hydratedItems,
+      items: publicItems,
       mrpTotal: round2(order.mrpTotal),
       discountAmount: round2(order.discountAmount),
       savingsAmount: round2(order.savingsAmount),
@@ -11617,6 +12406,400 @@ app.delete("/campaigns/:id", requireAdmin, async (req, res) => {
     await Campaign.findByIdAndDelete(req.params.id);
     res.json({ message: "Campaign deleted" });
   } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// ==========================================
+// 🧮 DAY-CLOSE CASH REGISTER (Z-REPORT) & PETTY EXPENSES
+// ==========================================
+app.get("/shops/:shopId/cash-register/today", requireShop, async (req, res) => {
+  try {
+    if (req.shop._id.toString() !== req.params.shopId) {
+      return res.status(403).json({ error: "Not your shop" });
+    }
+    const dateKey = getIstDateKey(req.query?.dateKey ? new Date(String(req.query.dateKey)) : new Date());
+    const [session, todayKhataCollections] = await Promise.all([
+      CashRegisterSession.findOne({ shopId: req.shop._id, dateKey }).lean(),
+      getTodayKhataCollectionsForShop(req.shop._id, dateKey),
+    ]);
+    res.json({
+      dateKey,
+      session: session || null,
+      todayKhataCollections,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get("/shops/:shopId/cash-register/history", requireShop, async (req, res) => {
+  try {
+    if (req.shop._id.toString() !== req.params.shopId) {
+      return res.status(403).json({ error: "Not your shop" });
+    }
+    const sessions = await CashRegisterSession.find({ shopId: req.shop._id })
+      .sort({ dateKey: -1 })
+      .limit(30)
+      .lean();
+    res.json({ sessions });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post("/shops/:shopId/cash-register/open", requireShop, async (req, res) => {
+  try {
+    if (req.shop._id.toString() !== req.params.shopId) {
+      return res.status(403).json({ error: "Not your shop" });
+    }
+    const dateKey = /^\d{4}-\d{2}-\d{2}$/.test(String(req.body?.dateKey || ''))
+      ? String(req.body.dateKey)
+      : getIstDateKey();
+    const openingCash = Math.max(0, round2(Number(req.body?.openingCash) || 0));
+    const openedByCashier = String(req.body?.cashierName || 'Owner').trim().slice(0, 60) || 'Owner';
+
+    let session = await CashRegisterSession.findOne({ shopId: req.shop._id, dateKey });
+    if (!session) {
+      session = await CashRegisterSession.create({
+        shopId: req.shop._id,
+        dateKey,
+        status: 'OPEN',
+        openingCash,
+        openedAt: new Date(),
+        openedByCashier,
+      });
+    } else {
+      session.openingCash = openingCash;
+      if (session.status === 'CLOSED') {
+        session.status = 'OPEN';
+      }
+      await session.save();
+    }
+    const todayKhataCollections = await getTodayKhataCollectionsForShop(req.shop._id, dateKey);
+    res.json({ success: true, session, todayKhataCollections });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post("/shops/:shopId/cash-register/expense", requireShop, async (req, res) => {
+  try {
+    if (req.shop._id.toString() !== req.params.shopId) {
+      return res.status(403).json({ error: "Not your shop" });
+    }
+    const dateKey = /^\d{4}-\d{2}-\d{2}$/.test(String(req.body?.dateKey || ''))
+      ? String(req.body.dateKey)
+      : getIstDateKey();
+    const title = String(req.body?.title || '').trim().slice(0, 100);
+    const category = String(req.body?.category || 'Misc').trim().slice(0, 40) || 'Misc';
+    const amount = round2(Number(req.body?.amount));
+    const paymentMode = String(req.body?.paymentMode || 'CASH').toUpperCase() === 'UPI' ? 'UPI' : 'CASH';
+    const createdByCashier = String(req.body?.cashierName || 'Owner').trim().slice(0, 60) || 'Owner';
+    const clientMutationId = String(req.body?.clientMutationId || '').trim().slice(0, 80);
+
+    if (!title) return res.status(400).json({ error: "Expense title is required." });
+    if (!Number.isFinite(amount) || amount <= 0) {
+      return res.status(400).json({ error: "Expense amount must be greater than ₹0." });
+    }
+
+    let session = await CashRegisterSession.findOne({ shopId: req.shop._id, dateKey });
+    if (!session) {
+      session = await CashRegisterSession.create({
+        shopId: req.shop._id,
+        dateKey,
+        status: 'OPEN',
+        openingCash: 0,
+        openedAt: new Date(),
+        openedByCashier: createdByCashier,
+      });
+    }
+    if (session.status === 'CLOSED') {
+      return res.status(400).json({ error: "Today's cash register is already closed. Reopen it to add expenses." });
+    }
+
+    if (clientMutationId && (session.expenses || []).some(e => e.clientMutationId === clientMutationId)) {
+      return res.json({ success: true, duplicate: true, session });
+    }
+
+    session.expenses.unshift({
+      title,
+      category,
+      amount,
+      paymentMode,
+      createdByCashier,
+      clientMutationId,
+      createdAt: new Date(),
+    });
+    await session.save();
+    res.json({ success: true, session });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.delete("/shops/:shopId/cash-register/expense/:expenseId", requireShop, async (req, res) => {
+  try {
+    if (req.shop._id.toString() !== req.params.shopId) {
+      return res.status(403).json({ error: "Not your shop" });
+    }
+    const dateKey = /^\d{4}-\d{2}-\d{2}$/.test(String(req.query?.dateKey || ''))
+      ? String(req.query.dateKey)
+      : getIstDateKey();
+    const session = await CashRegisterSession.findOne({ shopId: req.shop._id, dateKey });
+    if (!session) return res.status(404).json({ error: "Register session not found." });
+    if (session.status === 'CLOSED') {
+      return res.status(400).json({ error: "Reopen register before editing expenses." });
+    }
+    session.expenses = (session.expenses || []).filter(e => String(e._id) !== String(req.params.expenseId));
+    await session.save();
+    res.json({ success: true, session });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post("/shops/:shopId/cash-register/close", requireShop, async (req, res) => {
+  try {
+    if (req.shop._id.toString() !== req.params.shopId) {
+      return res.status(403).json({ error: "Not your shop" });
+    }
+    const dateKey = /^\d{4}-\d{2}-\d{2}$/.test(String(req.body?.dateKey || ''))
+      ? String(req.body.dateKey)
+      : getIstDateKey();
+    const actualClosingCash = Math.max(0, round2(Number(req.body?.actualClosingCash) || 0));
+    const expectedCash = round2(Number(req.body?.expectedCash) || 0);
+    const notes = String(req.body?.notes || '').trim().slice(0, 300);
+    const closedByCashier = String(req.body?.cashierName || 'Owner').trim().slice(0, 60) || 'Owner';
+    const closingSummary = req.body?.closingSummary || null;
+
+    let session = await CashRegisterSession.findOne({ shopId: req.shop._id, dateKey });
+    if (!session) {
+      session = await CashRegisterSession.create({
+        shopId: req.shop._id,
+        dateKey,
+        status: 'OPEN',
+        openingCash: Math.max(0, round2(Number(req.body?.openingCash) || 0)),
+        openedByCashier: closedByCashier,
+      });
+    }
+
+    session.status = 'CLOSED';
+    session.closedAt = new Date();
+    session.closedByCashier = closedByCashier;
+    session.actualClosingCash = actualClosingCash;
+    session.expectedCash = expectedCash;
+    session.cashVariance = round2(actualClosingCash - expectedCash);
+    session.notes = notes;
+    if (closingSummary) session.closingSummary = closingSummary;
+    await session.save();
+
+    res.json({ success: true, session });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post("/shops/:shopId/cash-register/reopen", requireShop, async (req, res) => {
+  try {
+    if (req.shop._id.toString() !== req.params.shopId) {
+      return res.status(403).json({ error: "Not your shop" });
+    }
+    const dateKey = /^\d{4}-\d{2}-\d{2}$/.test(String(req.body?.dateKey || ''))
+      ? String(req.body.dateKey)
+      : getIstDateKey();
+    const session = await CashRegisterSession.findOne({ shopId: req.shop._id, dateKey });
+    if (!session) return res.status(404).json({ error: "Register session not found." });
+    session.status = 'OPEN';
+    await session.save();
+    res.json({ success: true, session });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ==========================================
+// 👥 CASHIER / STAFF PINs & OWNER CONTROLS
+// ==========================================
+const serializePosStaffList = (shopDoc) => {
+  return (shopDoc?.posStaff || []).map(s => ({
+    _id: String(s._id),
+    name: s.name,
+    role: s.role || 'CASHIER',
+    pinHash: s.pinHash || '',
+    hasPin: Boolean(s.pinHash),
+    maxDiscountAmount: Number(s.maxDiscountAmount ?? 100),
+    canEditPrice: Boolean(s.canEditPrice),
+    canVoidOrReturn: Boolean(s.canVoidOrReturn),
+    canViewProfit: Boolean(s.canViewProfit),
+    canCloseRegister: Boolean(s.canCloseRegister),
+    isActive: s.isActive !== false,
+  }));
+};
+
+app.get("/shops/:shopId/pos-staff", requireShop, async (req, res) => {
+  try {
+    if (req.shop._id.toString() !== req.params.shopId) {
+      return res.status(403).json({ error: "Not your shop" });
+    }
+    const shop = await Shop.findById(req.params.shopId)
+      .select('posStaff +ownerPosPinHash +posStaff.pinHash posInvoiceConfig')
+      .lean();
+    if (!shop) return res.status(404).json({ error: "Shop not found." });
+    res.json({
+      ownerPinSet: Boolean(shop.ownerPosPinHash),
+      ownerPosPinHash: shop.ownerPosPinHash || '',
+      posStaff: serializePosStaffList(shop),
+      posInvoiceConfig: shop.posInvoiceConfig || { prefix: 'INV', fyCode: getIndianFyCode(), nextSeq: 1 },
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post("/shops/:shopId/pos-staff/owner-pin", requireShop, async (req, res) => {
+  try {
+    if (req.shop._id.toString() !== req.params.shopId) {
+      return res.status(403).json({ error: "Not your shop" });
+    }
+    const newPin = String(req.body?.pin || '').trim();
+    const currentPin = String(req.body?.currentPin || '').trim();
+    const shop = await Shop.findById(req.params.shopId).select('+ownerPosPinHash');
+    if (!shop) return res.status(404).json({ error: "Shop not found." });
+
+    if (shop.ownerPosPinHash) {
+      if (!currentPin || hashPosPin(shop._id, currentPin) !== shop.ownerPosPinHash) {
+        return res.status(403).json({ error: "Current Owner PIN is incorrect." });
+      }
+    }
+
+    if (!newPin) {
+      // Clear owner PIN if empty string passed after verifying currentPin
+      shop.ownerPosPinHash = '';
+    } else {
+      if (!/^\d{4,6}$/.test(newPin)) {
+        return res.status(400).json({ error: "Owner PIN must be 4 to 6 digits." });
+      }
+      shop.ownerPosPinHash = hashPosPin(shop._id, newPin);
+    }
+    await shop.save();
+    res.json({
+      success: true,
+      ownerPinSet: Boolean(shop.ownerPosPinHash),
+      ownerPosPinHash: shop.ownerPosPinHash || '',
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post("/shops/:shopId/pos-staff", requireShop, async (req, res) => {
+  try {
+    if (req.shop._id.toString() !== req.params.shopId) {
+      return res.status(403).json({ error: "Not your shop" });
+    }
+    const name = String(req.body?.name || '').trim().slice(0, 60);
+    const pin = String(req.body?.pin || '').trim();
+    const role = String(req.body?.role || 'CASHIER').toUpperCase() === 'MANAGER' ? 'MANAGER' : 'CASHIER';
+    if (!name) return res.status(400).json({ error: "Staff name is required." });
+    if (!/^\d{4,6}$/.test(pin)) return res.status(400).json({ error: "Staff PIN must be 4 to 6 digits." });
+
+    const shop = await Shop.findById(req.params.shopId).select('posStaff +ownerPosPinHash +posStaff.pinHash');
+    if (!shop) return res.status(404).json({ error: "Shop not found." });
+
+    if (shop.ownerPosPinHash) {
+      const ownerPin = String(req.body?.ownerPin || '').trim();
+      if (!ownerPin || hashPosPin(shop._id, ownerPin) !== shop.ownerPosPinHash) {
+        return res.status(403).json({ error: "Valid Owner PIN is required to add staff." });
+      }
+    }
+
+    const pinHash = hashPosPin(shop._id, pin);
+    if ((shop.posStaff || []).some(s => s.pinHash === pinHash)) {
+      return res.status(400).json({ error: "This PIN is already used by another staff member." });
+    }
+
+    shop.posStaff.push({
+      name,
+      role,
+      pinHash,
+      maxDiscountAmount: Math.max(0, round2(Number(req.body?.maxDiscountAmount ?? (role === 'MANAGER' ? 500 : 100)))),
+      canEditPrice: Boolean(req.body?.canEditPrice ?? (role === 'MANAGER')),
+      canVoidOrReturn: Boolean(req.body?.canVoidOrReturn ?? (role === 'MANAGER')),
+      canViewProfit: Boolean(req.body?.canViewProfit ?? false),
+      canCloseRegister: Boolean(req.body?.canCloseRegister ?? (role === 'MANAGER')),
+      isActive: true,
+    });
+    shop.markModified('posStaff');
+    await shop.save();
+
+    res.json({ success: true, posStaff: serializePosStaffList(shop) });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.patch("/shops/:shopId/pos-staff/:staffId", requireShop, async (req, res) => {
+  try {
+    if (req.shop._id.toString() !== req.params.shopId) {
+      return res.status(403).json({ error: "Not your shop" });
+    }
+    const shop = await Shop.findById(req.params.shopId).select('posStaff +ownerPosPinHash +posStaff.pinHash');
+    if (!shop) return res.status(404).json({ error: "Shop not found." });
+
+    if (shop.ownerPosPinHash) {
+      const ownerPin = String(req.body?.ownerPin || '').trim();
+      if (!ownerPin || hashPosPin(shop._id, ownerPin) !== shop.ownerPosPinHash) {
+        return res.status(403).json({ error: "Valid Owner PIN is required to modify staff." });
+      }
+    }
+
+    const idx = (shop.posStaff || []).findIndex(s => String(s._id) === String(req.params.staffId));
+    if (idx === -1) return res.status(404).json({ error: "Staff member not found." });
+
+    const s = shop.posStaff[idx];
+    if (req.body?.name) s.name = String(req.body.name).trim().slice(0, 60);
+    if (req.body?.role) s.role = String(req.body.role).toUpperCase() === 'MANAGER' ? 'MANAGER' : 'CASHIER';
+    if (req.body?.pin) {
+      const pin = String(req.body.pin).trim();
+      if (!/^\d{4,6}$/.test(pin)) return res.status(400).json({ error: "PIN must be 4 to 6 digits." });
+      s.pinHash = hashPosPin(shop._id, pin);
+    }
+    if (req.body?.maxDiscountAmount !== undefined) s.maxDiscountAmount = Math.max(0, round2(Number(req.body.maxDiscountAmount) || 0));
+    if (req.body?.canEditPrice !== undefined) s.canEditPrice = Boolean(req.body.canEditPrice);
+    if (req.body?.canVoidOrReturn !== undefined) s.canVoidOrReturn = Boolean(req.body.canVoidOrReturn);
+    if (req.body?.canViewProfit !== undefined) s.canViewProfit = Boolean(req.body.canViewProfit);
+    if (req.body?.canCloseRegister !== undefined) s.canCloseRegister = Boolean(req.body.canCloseRegister);
+    if (req.body?.isActive !== undefined) s.isActive = Boolean(req.body.isActive);
+
+    shop.markModified('posStaff');
+    await shop.save();
+    res.json({ success: true, posStaff: serializePosStaffList(shop) });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.delete("/shops/:shopId/pos-staff/:staffId", requireShop, async (req, res) => {
+  try {
+    if (req.shop._id.toString() !== req.params.shopId) {
+      return res.status(403).json({ error: "Not your shop" });
+    }
+    const shop = await Shop.findById(req.params.shopId).select('posStaff +ownerPosPinHash +posStaff.pinHash');
+    if (!shop) return res.status(404).json({ error: "Shop not found." });
+
+    if (shop.ownerPosPinHash) {
+      const ownerPin = String(req.query?.ownerPin || req.body?.ownerPin || '').trim();
+      if (!ownerPin || hashPosPin(shop._id, ownerPin) !== shop.ownerPosPinHash) {
+        return res.status(403).json({ error: "Valid Owner PIN is required to remove staff." });
+      }
+    }
+
+    shop.posStaff = (shop.posStaff || []).filter(s => String(s._id) !== String(req.params.staffId));
+    shop.markModified('posStaff');
+    await shop.save();
+    res.json({ success: true, posStaff: serializePosStaffList(shop) });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
 // ==========================================
