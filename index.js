@@ -320,6 +320,8 @@ const shopSchema = new mongoose.Schema({
     sellingPrice: Number,
     purchasePrice: { type: Number, default: 0 },
     stockCount: { type: Number, default: 0 },
+    minStockLevel: { type: Number, default: 5 },
+    expiryDate: { type: Date, default: null },
     inStock: { type: Boolean, default: true },
     isFeatured: { type: Boolean, default: false },
     featuredRank: { type: Number, default: 999 },
@@ -340,6 +342,8 @@ const shopSchema = new mongoose.Schema({
       sellingPrice: { type: Number, default: 0 },
       purchasePrice: { type: Number, default: 0 },
       stockCount: { type: Number, default: 0 },
+      minStockLevel: { type: Number, default: 5 },
+      expiryDate: { type: Date, default: null },
       inStock: { type: Boolean, default: true },
       emoji: { type: String, default: '🛒' },
       createdAt: { type: Date, default: Date.now },
@@ -850,6 +854,89 @@ const cashRegisterSessionSchema = new mongoose.Schema({
 }, { timestamps: true });
 cashRegisterSessionSchema.index({ shopId: 1, dateKey: 1 }, { unique: true });
 const CashRegisterSession = mongoose.model("CashRegisterSession", cashRegisterSessionSchema);
+
+// 🚚 WHOLESALER / SUPPLIER & PURCHASE STOCK-IN SCHEMAS (Phase 4A)
+const supplierSchema = new mongoose.Schema({
+  shopId: { type: mongoose.Schema.Types.ObjectId, ref: 'Shop', required: true, index: true },
+  name: { type: String, required: true, trim: true },
+  phone: { type: String, default: '', trim: true },
+  gstin: { type: String, default: '', trim: true },
+  address: { type: String, default: '', trim: true },
+  notes: { type: String, default: '', trim: true },
+  totalPurchased: { type: Number, default: 0 },
+  totalPaid: { type: Number, default: 0 },
+  currentBalance: { type: Number, default: 0 },
+  lastInvoiceAt: { type: Date, default: null },
+  isActive: { type: Boolean, default: true },
+}, { timestamps: true });
+supplierSchema.index({ shopId: 1, currentBalance: -1, name: 1 });
+const Supplier = mongoose.model("Supplier", supplierSchema);
+
+const purchaseInvoiceSchema = new mongoose.Schema({
+  shopId: { type: mongoose.Schema.Types.ObjectId, ref: 'Shop', required: true, index: true },
+  supplierId: { type: mongoose.Schema.Types.ObjectId, ref: 'Supplier', default: null },
+  supplierName: { type: String, default: 'Cash / Walk-in Distributor', trim: true },
+  supplierPhone: { type: String, default: '', trim: true },
+  invoiceNumber: { type: String, default: '', trim: true },
+  invoiceDate: { type: Date, default: Date.now },
+  items: {
+    type: [{
+      productId: String,
+      isLocalBarcodeItem: { type: Boolean, default: false },
+      name: String,
+      qnty: { type: String, default: '' },
+      barcode: { type: String, default: '' },
+      qty: Number,
+      purchasePrice: Number,
+      sellingPrice: { type: Number, default: 0 },
+      mrp: { type: Number, default: 0 },
+      expiryDate: { type: Date, default: null },
+      lineTotal: Number,
+      _id: false,
+    }],
+    default: [],
+  },
+  subtotal: { type: Number, default: 0 },
+  discountAmount: { type: Number, default: 0 },
+  totalAmount: { type: Number, default: 0 },
+  paidAmount: { type: Number, default: 0 },
+  balanceAdded: { type: Number, default: 0 },
+  paymentMode: { type: String, enum: ['CASH', 'UPI', 'CREDIT'], default: 'CASH' },
+  notes: { type: String, default: '' },
+  createdByCashier: { type: String, default: 'Owner' },
+  clientMutationId: { type: String, default: undefined },
+  createdAt: { type: Date, default: Date.now },
+});
+purchaseInvoiceSchema.index({ shopId: 1, createdAt: -1 });
+purchaseInvoiceSchema.index(
+  { shopId: 1, clientMutationId: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { clientMutationId: { $type: "string", $gt: "" } },
+  }
+);
+const PurchaseInvoice = mongoose.model("PurchaseInvoice", purchaseInvoiceSchema);
+
+const supplierPaymentSchema = new mongoose.Schema({
+  shopId: { type: mongoose.Schema.Types.ObjectId, ref: 'Shop', required: true, index: true },
+  supplierId: { type: mongoose.Schema.Types.ObjectId, ref: 'Supplier', required: true, index: true },
+  supplierName: { type: String, default: '' },
+  amount: { type: Number, required: true },
+  paymentMode: { type: String, enum: ['CASH', 'UPI'], default: 'CASH' },
+  note: { type: String, default: '' },
+  createdByCashier: { type: String, default: 'Owner' },
+  clientMutationId: { type: String, default: undefined },
+  createdAt: { type: Date, default: Date.now },
+});
+supplierPaymentSchema.index({ shopId: 1, supplierId: 1, createdAt: -1 });
+supplierPaymentSchema.index(
+  { shopId: 1, clientMutationId: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { clientMutationId: { $type: "string", $gt: "" } },
+  }
+);
+const SupplierPayment = mongoose.model("SupplierPayment", supplierPaymentSchema);
 
 function hashPosPin(shopId, pin) {
   const clean = String(pin || '').trim();
@@ -7102,7 +7189,7 @@ app.post("/shops/:shopId/inventory", requireShop, async (req, res) => {
     if (req.shop._id.toString() !== req.params.shopId) {
       return res.status(403).json({ error: "Cannot edit another shop's inventory" });
     }
-    const { productId, sellingPrice, purchasePrice, inStock, isFeatured, featuredRank, stockCount } = req.body;
+    const { productId, sellingPrice, purchasePrice, inStock, isFeatured, featuredRank, stockCount, expiryDate, minStockLevel } = req.body;
     if (!productId || !mongoose.isValidObjectId(productId)) {
       return res.status(400).json({ error: "Valid productId required." });
     }
@@ -7120,6 +7207,24 @@ app.post("/shops/:shopId/inventory", requireShop, async (req, res) => {
         return res.status(400).json({ error: "purchasePrice must be a non-negative number." });
       }
       costVal = parsedCost;
+    }
+    let expiryVal;
+    let hasExpiryUpdate = false;
+    if (expiryDate !== undefined) {
+      hasExpiryUpdate = true;
+      if (!expiryDate) {
+        expiryVal = null;
+      } else {
+        const parsedExp = new Date(expiryDate);
+        if (!Number.isNaN(parsedExp.getTime())) {
+          expiryVal = parsedExp;
+        }
+      }
+    }
+    let minStockVal;
+    if (minStockLevel !== undefined && minStockLevel !== null && minStockLevel !== '') {
+      const parsedMin = Math.max(0, Math.round(Number(minStockLevel) || 0));
+      minStockVal = parsedMin;
     }
     let stockCountVal;
     if (stockCount !== undefined && stockCount !== null && stockCount !== '') {
@@ -7142,6 +7247,8 @@ app.post("/shops/:shopId/inventory", requireShop, async (req, res) => {
       const updateData = {};
       if (priceVal !== undefined) updateData[`inventory.${existingIndex}.sellingPrice`] = priceVal;
       if (costVal !== undefined) updateData[`inventory.${existingIndex}.purchasePrice`] = costVal;
+      if (hasExpiryUpdate) updateData[`inventory.${existingIndex}.expiryDate`] = expiryVal;
+      if (minStockVal !== undefined) updateData[`inventory.${existingIndex}.minStockLevel`] = minStockVal;
       if (stockCountVal !== undefined) {
         updateData[`inventory.${existingIndex}.stockCount`] = stockCountVal;
         if (isStockMode && stockCountVal === 0) {
@@ -7178,6 +7285,8 @@ app.post("/shops/:shopId/inventory", requireShop, async (req, res) => {
             sellingPrice: priceVal,
             purchasePrice: costVal !== undefined ? costVal : 0,
             stockCount: initStock,
+            minStockLevel: minStockVal !== undefined ? minStockVal : 5,
+            ...(hasExpiryUpdate ? { expiryDate: expiryVal } : {}),
             inStock: initInStock,
             isFeatured: Boolean(isFeatured),
             featuredRank: featuredRank !== undefined ? Number(featuredRank) : 999,
@@ -7193,6 +7302,8 @@ app.post("/shops/:shopId/inventory", requireShop, async (req, res) => {
       productId,
       sellingPrice: priceVal,
       ...(costVal !== undefined ? { purchasePrice: costVal } : {}),
+      ...(hasExpiryUpdate ? { expiryDate: expiryVal } : {}),
+      ...(minStockVal !== undefined ? { minStockLevel: minStockVal } : {}),
       stockCount: resolvedStockCount,
       inStock: resolvedInStock !== undefined ? resolvedInStock : true,
       isFeatured: isFeatured !== undefined ? Boolean(isFeatured) : false,
@@ -8588,9 +8699,9 @@ app.get("/shops/:shopId/pos-sync", requireShop, async (req, res) => {
 
     const todayDateKey = getIstDateKey();
 
-    const [shopDoc, khataAccounts, recentPosBills, todayRegister, todayKhataCollections] = await Promise.all([
+    const [shopDoc, khataAccounts, recentPosBills, todayRegister, todayKhataCollections, suppliers] = await Promise.all([
       Shop.findById(req.params.shopId)
-        .select('name phone pincode fullAddress fssai gst upiId inventoryMode canUseCounterPos canUseBarcodeScanner coinsRedeemEnabled coinsEarnEnabled posInvoiceConfig +ownerPosPinHash posStaff inventory.product inventory.sellingPrice inventory.purchasePrice inventory.stockCount inventory.inStock localBarcodeCatalog')
+        .select('name phone pincode fullAddress fssai gst upiId inventoryMode canUseCounterPos canUseBarcodeScanner coinsRedeemEnabled coinsEarnEnabled posInvoiceConfig +ownerPosPinHash posStaff inventory.product inventory.sellingPrice inventory.purchasePrice inventory.stockCount inventory.minStockLevel inventory.expiryDate inventory.inStock localBarcodeCatalog')
         .select('+posStaff.pinHash')
         .populate('inventory.product', 'name brand category qnty mrp emoji image barcode searchTags')
         .lean(),
@@ -8605,6 +8716,7 @@ app.get("/shops/:shopId/pos-sync", requireShop, async (req, res) => {
         .lean(),
       CashRegisterSession.findOne({ shopId: req.params.shopId, dateKey: todayDateKey }).lean(),
       getTodayKhataCollectionsForShop(req.params.shopId, todayDateKey),
+      Supplier.find({ shopId: req.params.shopId, isActive: { $ne: false } }).sort({ currentBalance: -1, name: 1 }).lean(),
     ]);
 
     if (!shopDoc) {
@@ -8629,6 +8741,8 @@ app.get("/shops/:shopId/pos-sync", requireShop, async (req, res) => {
           sellingPrice: Number(inv.sellingPrice ?? p.mrp ?? 0),
           purchasePrice: Number(inv.purchasePrice) || 0,
           stockCount: Number(inv.stockCount) || 0,
+          minStockLevel: Number(inv.minStockLevel ?? 5),
+          expiryDate: inv.expiryDate || null,
           inStock: inv.inStock !== false,
         };
       });
@@ -8649,6 +8763,8 @@ app.get("/shops/:shopId/pos-sync", requireShop, async (req, res) => {
         sellingPrice: Number(lb.sellingPrice ?? lb.mrp ?? 0),
         purchasePrice: Number(lb.purchasePrice) || 0,
         stockCount: Number(lb.stockCount) || 0,
+        minStockLevel: Number(lb.minStockLevel ?? 5),
+        expiryDate: lb.expiryDate || null,
         inStock: lb.inStock !== false,
         isLocalBarcodeItem: true,
       });
@@ -8690,6 +8806,7 @@ app.get("/shops/:shopId/pos-sync", requireShop, async (req, res) => {
       },
       todayRegister: todayRegister || null,
       todayKhataCollections,
+      suppliers,
       inventory,
       khataAccounts,
       recentPosBills,
@@ -11928,158 +12045,6 @@ app.put("/ranking-config", requireAdmin, async (req, res) => {
     }
     const doc = await RankingConfig.findOneAndUpdate(
       { singleton: 'main' },
-      { $set: { enabled, brandOrder, updatedAt: new Date() } },
-      { new: true, upsert: true }
-    );
-    res.json(doc);
-  } catch (err) {
-    console.error("ranking-config PUT failed:", err);
-    res.status(500).json({ error: "Failed to save config" });
-  }
-});
-
-// ==========================================
-// 🪙 LOYALTY COINS CONFIG & ANALYTICS API
-// ==========================================
-app.get("/coin-config", async (_req, res) => {
-  try {
-    const config = await getCoinConfig();
-    res.json(config);
-  } catch (err) {
-    console.error("coin-config GET failed:", err);
-    res.status(500).json({ error: "Failed to fetch coin config" });
-  }
-});
-
-app.put("/coin-config", requireAdmin, async (req, res) => {
-  try {
-    const normalized = normalizeCoinConfig({ ...(req.body || {}), updatedAt: new Date() });
-    const doc = await CoinConfig.findOneAndUpdate(
-      { singleton: 'main' },
-      { $set: normalized },
-      { new: true, upsert: true }
-    ).lean();
-    const clean = normalizeCoinConfig(doc);
-    coinConfigCache = { data: clean, expiresAt: Date.now() + 60 * 1000 };
-    res.json(clean);
-  } catch (err) {
-    console.error("coin-config PUT failed:", err);
-    res.status(500).json({ error: "Failed to save coin config" });
-  }
-});
-
-app.get("/admin/coins/analytics", requireAdmin, async (req, res) => {
-  try {
-    const range = String(req.query.range || 'all').toLowerCase();
-    const now = new Date();
-    let sinceDate = null;
-    if (range === 'today') {
-      sinceDate = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-    } else if (range === '7d') {
-      sinceDate = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
-    } else if (range === '30d') {
-      sinceDate = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000);
-    }
-
-    const orderMatch = {
-      status: { $not: /cancel|reject/i },
-      ...(sinceDate ? { createdAt: { $gte: sinceDate } } : {}),
-    };
-
-    const [coinConfig, shops, perShopStats, walletAgg] = await Promise.all([
-      getCoinConfig(),
-      Shop.find({})
-        .select('name phone pincode isOpen coinsRedeemEnabled coinsEarnEnabled')
-        .sort({ name: 1 })
-        .lean(),
-      Order.aggregate([
-        { $match: orderMatch },
-        {
-          $group: {
-            _id: '$shopId',
-            coinsGiven: { $sum: { $ifNull: ['$coinsEarned', 0] } },
-            onlineCoinsGiven: {
-              $sum: {
-                $cond: [{ $ne: ['$orderSource', 'POS'] }, { $ifNull: ['$coinsEarned', 0] }, 0]
-              }
-            },
-            posCoinsGiven: {
-              $sum: {
-                $cond: [{ $eq: ['$orderSource', 'POS'] }, { $ifNull: ['$coinsEarned', 0] }, 0]
-              }
-            },
-            coinsUsed: { $sum: { $ifNull: ['$coinsUsed', 0] } },
-            earnOrdersCount: {
-              $sum: { $cond: [{ $gt: [{ $ifNull: ['$coinsEarned', 0] }, 0] }, 1, 0] }
-            },
-            redeemOrdersCount: {
-              $sum: { $cond: [{ $gt: [{ $ifNull: ['$coinsUsed', 0] }, 0] }, 1, 0] }
-            },
-            totalOrdersCount: { $sum: 1 },
-          }
-        }
-      ]),
-      User.aggregate([
-        {
-          $group: {
-            _id: null,
-            totalUserWalletCoins: { $sum: { $ifNull: ['$coins', 0] } },
-            usersWithCoins: { $sum: { $cond: [{ $gt: [{ $ifNull: ['$coins', 0] }, 0] }, 1, 0] } },
-          }
-        }
-      ])
-    ]);
-
-    const statsByShopId = new Map();
-    for (const row of perShopStats) {
-      if (row?._id) statsByShopId.set(String(row._id), row);
-    }
-
-    const coinsPerRupee = coinConfig.coinsPerRupee || 10;
-    let totalCoinsIssued = 0;
-    let totalCoinsRedeemed = 0;
-    let ordersWithEarn = 0;
-    let ordersWithRedeem = 0;
-    let totalOrdersAnalyzed = 0;
-
-    const shopRows = shops.map(shop => {
-      const st = statsByShopId.get(String(shop._id)) || {};
-      const coinsGiven = Number(st.coinsGiven) || 0;
-      const onlineCoinsGiven = Number(st.onlineCoinsGiven) || 0;
-      const posCoinsGiven = Number(st.posCoinsGiven) || 0;
-      const coinsUsed = Number(st.coinsUsed) || 0;
-      const earnCount = Number(st.earnOrdersCount) || 0;
-      const redeemCount = Number(st.redeemOrdersCount) || 0;
-      const totalCount = Number(st.totalOrdersCount) || 0;
-
-      totalCoinsIssued += coinsGiven;
-      totalCoinsRedeemed += coinsUsed;
-      ordersWithEarn += earnCount;
-      ordersWithRedeem += redeemCount;
-      totalOrdersAnalyzed += totalCount;
-
-      return {
-        _id: shop._id,
-        name: shop.name,
-        phone: shop.phone,
-        pincode: shop.pincode,
-        isOpen: shop.isOpen !== false,
-        coinsRedeemEnabled: shop.coinsRedeemEnabled !== false,
-        coinsEarnEnabled: shop.coinsEarnEnabled !== false,
-        coinsGiven,
-        onlineCoinsGiven,
-        posCoinsGiven,
-        coinsUsed,
-        discountRupees: Number((coinsUsed / coinsPerRupee).toFixed(2)),
-        earnOrdersCount: earnCount,
-        redeemOrdersCount: redeemCount,
-        totalOrdersCount: totalCount,
-        netCoinsDelta: coinsGiven - coinsUsed,
-      };
-    }).sort((a, b) => (b.coinsGiven + b.coinsUsed) - (a.coinsGiven + a.coinsUsed) || a.name.localeCompare(b.name));
-
-    const walletSummary = walletAgg[0] || {};
-    res.json({
       range,
       config: coinConfig,
       summary: {
@@ -12798,6 +12763,387 @@ app.delete("/shops/:shopId/pos-staff/:staffId", requireShop, async (req, res) =>
     await shop.save();
     res.json({ success: true, posStaff: serializePosStaffList(shop) });
   } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ==========================================
+// 🚚 WHOLESALER SUPPLIERS & PURCHASE STOCK-IN ROUTES (Phase 4A)
+// ==========================================
+app.get("/shops/:shopId/suppliers", requireShop, async (req, res) => {
+  try {
+    if (req.shop._id.toString() !== req.params.shopId) {
+      return res.status(403).json({ error: "Not your shop" });
+    }
+    const [suppliers, recentPayments] = await Promise.all([
+      Supplier.find({ shopId: req.shop._id, isActive: { $ne: false } })
+        .sort({ currentBalance: -1, name: 1 })
+        .lean(),
+      SupplierPayment.find({ shopId: req.shop._id })
+        .sort({ createdAt: -1 })
+        .limit(40)
+        .lean(),
+    ]);
+    const totalPayable = round2(suppliers.reduce((s, sp) => s + (Number(sp.currentBalance) || 0), 0));
+    res.json({ suppliers, recentPayments, totalPayable });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post("/shops/:shopId/suppliers", requireShop, async (req, res) => {
+  try {
+    if (req.shop._id.toString() !== req.params.shopId) {
+      return res.status(403).json({ error: "Not your shop" });
+    }
+    const name = String(req.body?.name || '').trim().slice(0, 100);
+    if (!name) return res.status(400).json({ error: "Supplier name is required." });
+    const cleanPhone = cleanIndianPhone(req.body?.phone);
+    const openingDue = Math.max(0, round2(Number(req.body?.openingBalance) || 0));
+
+    const supplier = await Supplier.create({
+      shopId: req.shop._id,
+      name,
+      phone: validatePhone(cleanPhone) ? cleanPhone : String(req.body?.phone || '').trim().slice(0, 20),
+      gstin: String(req.body?.gstin || '').trim().toUpperCase().slice(0, 20),
+      address: String(req.body?.address || '').trim().slice(0, 200),
+      notes: String(req.body?.notes || '').trim().slice(0, 250),
+      totalPurchased: openingDue,
+      currentBalance: openingDue,
+    });
+    res.json({ success: true, supplier });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.patch("/shops/:shopId/suppliers/:supplierId", requireShop, async (req, res) => {
+  try {
+    if (req.shop._id.toString() !== req.params.shopId) {
+      return res.status(403).json({ error: "Not your shop" });
+    }
+    const supplier = await Supplier.findOne({ _id: req.params.supplierId, shopId: req.shop._id });
+    if (!supplier) return res.status(404).json({ error: "Supplier not found." });
+    if (req.body?.name !== undefined) {
+      const n = String(req.body.name || '').trim().slice(0, 100);
+      if (!n) return res.status(400).json({ error: "Supplier name cannot be empty." });
+      supplier.name = n;
+    }
+    if (req.body?.phone !== undefined) supplier.phone = String(req.body.phone || '').trim().slice(0, 20);
+    if (req.body?.gstin !== undefined) supplier.gstin = String(req.body.gstin || '').trim().toUpperCase().slice(0, 20);
+    if (req.body?.address !== undefined) supplier.address = String(req.body.address || '').trim().slice(0, 200);
+    if (req.body?.notes !== undefined) supplier.notes = String(req.body.notes || '').trim().slice(0, 250);
+    await supplier.save();
+    res.json({ success: true, supplier });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.delete("/shops/:shopId/suppliers/:supplierId", requireShop, async (req, res) => {
+  try {
+    if (req.shop._id.toString() !== req.params.shopId) {
+      return res.status(403).json({ error: "Not your shop" });
+    }
+    const supplier = await Supplier.findOne({ _id: req.params.supplierId, shopId: req.shop._id });
+    if (!supplier) return res.status(404).json({ error: "Supplier not found." });
+    if (round2(supplier.currentBalance) > 0) {
+      return res.status(400).json({ error: `Clear pending ₹${supplier.currentBalance} supplier balance before removing.` });
+    }
+    supplier.isActive = false;
+    await supplier.save();
+    res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post("/shops/:shopId/suppliers/:supplierId/pay", requireShop, async (req, res) => {
+  const clientMutationId = String(req.body?.clientMutationId || '').trim().slice(0, 80);
+  try {
+    if (req.shop._id.toString() !== req.params.shopId) {
+      return res.status(403).json({ error: "Not your shop" });
+    }
+    if (clientMutationId) {
+      const dup = await SupplierPayment.findOne({ shopId: req.shop._id, clientMutationId }).lean();
+      if (dup) {
+        const sup = await Supplier.findById(dup.supplierId).lean();
+        return res.json({ success: true, duplicate: true, payment: dup, supplier: sup });
+      }
+    }
+    const supplier = await Supplier.findOne({ _id: req.params.supplierId, shopId: req.shop._id });
+    if (!supplier) return res.status(404).json({ error: "Supplier not found." });
+    const payAmt = round2(Number(req.body?.amount));
+    if (!Number.isFinite(payAmt) || payAmt <= 0) {
+      return res.status(400).json({ error: "Enter valid payment amount > ₹0." });
+    }
+    const paymentMode = String(req.body?.paymentMode || 'CASH').toUpperCase() === 'UPI' ? 'UPI' : 'CASH';
+    const createdByCashier = String(req.body?.cashierName || 'Owner').trim().slice(0, 60) || 'Owner';
+    const note = String(req.body?.note || '').trim().slice(0, 180);
+
+    const prevBal = round2(supplier.currentBalance);
+    const effectivePay = prevBal > 0 ? Math.min(prevBal, payAmt) : payAmt;
+    supplier.totalPaid = round2((supplier.totalPaid || 0) + effectivePay);
+    supplier.currentBalance = Math.max(0, round2(prevBal - effectivePay));
+    await supplier.save();
+
+    const payment = await SupplierPayment.create({
+      shopId: req.shop._id,
+      supplierId: supplier._id,
+      supplierName: supplier.name,
+      amount: effectivePay,
+      paymentMode,
+      note: note || `Paid to ${supplier.name} (${paymentMode})`,
+      createdByCashier,
+      ...(clientMutationId ? { clientMutationId } : {}),
+    });
+
+    res.json({ success: true, supplier, payment });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get("/shops/:shopId/purchases", requireShop, async (req, res) => {
+  try {
+    if (req.shop._id.toString() !== req.params.shopId) {
+      return res.status(403).json({ error: "Not your shop" });
+    }
+    const invoices = await PurchaseInvoice.find({ shopId: req.shop._id })
+      .sort({ createdAt: -1 })
+      .limit(100)
+      .lean();
+    res.json({ invoices });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post("/shops/:shopId/purchases", requireShop, async (req, res) => {
+  const clientMutationId = String(req.body?.clientMutationId || '').trim().slice(0, 80);
+  try {
+    if (req.shop._id.toString() !== req.params.shopId) {
+      return res.status(403).json({ error: "Not your shop" });
+    }
+    if (clientMutationId) {
+      const existingInv = await PurchaseInvoice.findOne({ shopId: req.shop._id, clientMutationId }).lean();
+      if (existingInv) {
+        const sup = existingInv.supplierId ? await Supplier.findById(existingInv.supplierId).lean() : null;
+        return res.json({ success: true, duplicate: true, invoice: existingInv, supplier: sup, inventoryUpdates: [] });
+      }
+    }
+
+    const rawItems = Array.isArray(req.body?.items) ? req.body.items : [];
+    if (rawItems.length === 0) {
+      return res.status(400).json({ error: "Add at least one item to stock in." });
+    }
+
+    const shop = await Shop.findById(req.params.shopId);
+    if (!shop) return res.status(404).json({ error: "Shop not found." });
+
+    let supplier = null;
+    if (req.body?.supplierId && mongoose.isValidObjectId(req.body.supplierId)) {
+      supplier = await Supplier.findOne({ _id: req.body.supplierId, shopId: shop._id });
+    }
+
+    const invMap = new Map();
+    for (let i = 0; i < (shop.inventory || []).length; i++) {
+      const pid = shop.inventory[i]?.product ? shop.inventory[i].product.toString() : '';
+      if (pid) invMap.set(pid, i);
+    }
+    const localMap = new Map();
+    for (let i = 0; i < (shop.localBarcodeCatalog || []).length; i++) {
+      const lb = shop.localBarcodeCatalog[i];
+      if (lb?._id) localMap.set(lb._id.toString(), i);
+      if (lb?.barcode) localMap.set(`bc::${String(lb.barcode).trim().toLowerCase()}`, i);
+    }
+
+    const verifiedItems = [];
+    const inventoryUpdates = [];
+    let subtotal = 0;
+    let shopDirty = false;
+    let localDirty = false;
+
+    for (const line of rawItems) {
+      if (!line) continue;
+      const qty = Math.max(0.01, round3(Number(line.qty) || 0));
+      if (!Number.isFinite(qty) || qty <= 0) continue;
+
+      const costVal = Math.max(0, round2(Number(line.purchasePrice) || 0));
+      const sellVal = Number(line.sellingPrice) > 0 ? round2(Number(line.sellingPrice)) : 0;
+      const mrpVal = Number(line.mrp) > 0 ? round2(Number(line.mrp)) : 0;
+      let expiryVal = null;
+      if (line.expiryDate) {
+        const d = new Date(line.expiryDate);
+        if (!Number.isNaN(d.getTime())) expiryVal = d;
+      }
+
+      const rawPid = String(line.productId || '').trim();
+      const rawBc = String(line.barcode || '').trim().toLowerCase();
+      const lineTotal = round2(qty * costVal);
+      subtotal = round2(subtotal + lineTotal);
+
+      let updatedItemMeta = null;
+
+      // 1. Check Shop Local Barcode Catalog first if marked local or matched by barcode
+      let localIdx = localMap.get(rawPid);
+      if (localIdx === undefined && rawBc) localIdx = localMap.get(`bc::${rawBc}`);
+
+      if (localIdx !== undefined && shop.localBarcodeCatalog[localIdx]) {
+        const lb = shop.localBarcodeCatalog[localIdx];
+        const nextStock = round3((Number(lb.stockCount) || 0) + qty);
+        lb.stockCount = nextStock;
+        lb.inStock = nextStock > 0 ? true : lb.inStock;
+        if (costVal > 0) lb.purchasePrice = costVal;
+        if (sellVal > 0) lb.sellingPrice = sellVal;
+        if (expiryVal) lb.expiryDate = expiryVal;
+        localDirty = true;
+        updatedItemMeta = {
+          productId: String(lb._id),
+          isLocalBarcodeItem: true,
+          stockCount: nextStock,
+          inStock: lb.inStock !== false,
+          purchasePrice: Number(lb.purchasePrice || costVal),
+          sellingPrice: Number(lb.sellingPrice || sellVal),
+          expiryDate: lb.expiryDate || null,
+        };
+      } else if (mongoose.isValidObjectId(rawPid)) {
+        if (invMap.has(rawPid)) {
+          const idx = invMap.get(rawPid);
+          const entry = shop.inventory[idx];
+          const nextStock = round3((Number(entry.stockCount) || 0) + qty);
+          entry.stockCount = nextStock;
+          if (nextStock > 0) entry.inStock = true;
+          if (costVal > 0) entry.purchasePrice = costVal;
+          if (sellVal > 0) entry.sellingPrice = sellVal;
+          if (expiryVal) entry.expiryDate = expiryVal;
+          shopDirty = true;
+          updatedItemMeta = {
+            productId: rawPid,
+            isLocalBarcodeItem: false,
+            stockCount: nextStock,
+            inStock: entry.inStock !== false,
+            purchasePrice: Number(entry.purchasePrice || costVal),
+            sellingPrice: Number(entry.sellingPrice || sellVal),
+            expiryDate: entry.expiryDate || null,
+          };
+        } else {
+          // MasterProduct exists in catalog, auto-add to shop inventory!
+          const masterProd = await MasterProduct.findById(rawPid).select('mrp').lean();
+          if (masterProd) {
+            const initSell = sellVal > 0 ? sellVal : Math.max(costVal, Number(masterProd.mrp || 0));
+            const newIdx = shop.inventory.length;
+            shop.inventory.push({
+              product: rawPid,
+              sellingPrice: initSell,
+              purchasePrice: costVal,
+              stockCount: qty,
+              minStockLevel: 5,
+              expiryDate: expiryVal,
+              inStock: true,
+              isFeatured: false,
+              featuredRank: 999,
+            });
+            invMap.set(rawPid, newIdx);
+            shopDirty = true;
+            updatedItemMeta = {
+              productId: rawPid,
+              isLocalBarcodeItem: false,
+              addedToShop: true,
+              stockCount: qty,
+              inStock: true,
+              purchasePrice: costVal,
+              sellingPrice: initSell,
+              expiryDate: expiryVal,
+            };
+          }
+        }
+      }
+
+      if (updatedItemMeta) inventoryUpdates.push(updatedItemMeta);
+
+      verifiedItems.push({
+        productId: updatedItemMeta?.productId || rawPid,
+        isLocalBarcodeItem: Boolean(updatedItemMeta?.isLocalBarcodeItem || line.isLocalBarcodeItem),
+        name: String(line.name || 'Item').trim().slice(0, 140),
+        qnty: String(line.qnty || '').trim().slice(0, 40),
+        barcode: String(line.barcode || '').trim().slice(0, 60),
+        qty,
+        purchasePrice: costVal,
+        sellingPrice: sellVal || Number(updatedItemMeta?.sellingPrice || 0),
+        mrp: mrpVal,
+        expiryDate: expiryVal,
+        lineTotal,
+      });
+    }
+
+    if (verifiedItems.length === 0) {
+      return res.status(400).json({ error: "No valid items in purchase entry." });
+    }
+
+    if (shopDirty) shop.markModified('inventory');
+    if (localDirty) shop.markModified('localBarcodeCatalog');
+    if (shopDirty || localDirty) {
+      await shop.save();
+      invalidateShopLeanMenuCache(shop._id);
+    }
+
+    const discountAmount = Math.max(0, Math.min(subtotal, round2(Number(req.body?.discountAmount) || 0)));
+    const totalAmount = Math.max(0, round2(subtotal - discountAmount));
+    const rawPayMode = String(req.body?.paymentMode || 'CASH').toUpperCase();
+    const paymentMode = ['CASH', 'UPI', 'CREDIT'].includes(rawPayMode) ? rawPayMode : 'CASH';
+    let paidAmount = paymentMode === 'CREDIT'
+      ? Math.max(0, Math.min(totalAmount, round2(Number(req.body?.paidAmount) || 0)))
+      : totalAmount;
+    if (paymentMode !== 'CREDIT' && req.body?.paidAmount !== undefined) {
+      paidAmount = Math.max(0, Math.min(totalAmount, round2(Number(req.body.paidAmount) || 0)));
+    }
+    const balanceAdded = Math.max(0, round2(totalAmount - paidAmount));
+
+    const fyCode = getIndianFyCode();
+    const invNoInput = String(req.body?.invoiceNumber || '').trim().slice(0, 60);
+    const invoiceNumber = invNoInput || `PUR/${fyCode}/${String(Date.now()).slice(-5)}`;
+    const parsedInvDate = req.body?.invoiceDate ? new Date(req.body.invoiceDate) : new Date();
+    const invoiceDate = !Number.isNaN(parsedInvDate.getTime()) ? parsedInvDate : new Date();
+
+    if (supplier) {
+      supplier.totalPurchased = round2((supplier.totalPurchased || 0) + totalAmount);
+      supplier.totalPaid = round2((supplier.totalPaid || 0) + paidAmount);
+      supplier.currentBalance = round2((supplier.currentBalance || 0) + balanceAdded);
+      supplier.lastInvoiceAt = invoiceDate;
+      await supplier.save();
+    }
+
+    const invoice = await PurchaseInvoice.create({
+      shopId: shop._id,
+      supplierId: supplier ? supplier._id : null,
+      supplierName: supplier ? supplier.name : (String(req.body?.supplierName || 'Cash / Walk-in Distributor').trim().slice(0, 100) || 'Cash / Walk-in Distributor'),
+      supplierPhone: supplier ? supplier.phone : String(req.body?.supplierPhone || '').trim().slice(0, 20),
+      invoiceNumber,
+      invoiceDate,
+      items: verifiedItems,
+      subtotal,
+      discountAmount,
+      totalAmount,
+      paidAmount,
+      balanceAdded,
+      paymentMode,
+      notes: String(req.body?.notes || '').trim().slice(0, 250),
+      createdByCashier: String(req.body?.cashierName || 'Owner').trim().slice(0, 60) || 'Owner',
+      ...(clientMutationId ? { clientMutationId } : {}),
+    });
+
+    notifyShopSSE(String(shop._id), 'refresh_orders');
+    res.json({ success: true, invoice, supplier, inventoryUpdates });
+  } catch (err) {
+    if (err && err.code === 11000 && clientMutationId) {
+      try {
+        const existingInv = await PurchaseInvoice.findOne({ shopId: req.shop._id, clientMutationId }).lean();
+        if (existingInv) {
+          return res.json({ success: true, duplicate: true, invoice: existingInv, supplier: null, inventoryUpdates: [] });
+        }
+      } catch { /* fall through */ }
+    }
     res.status(500).json({ error: err.message });
   }
 });
