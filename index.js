@@ -12325,6 +12325,47 @@ app.put("/ranking-config", requireAdmin, async (req, res) => {
     const doc = await RankingConfig.findOneAndUpdate(
       { singleton: 'main' },
       { $set: { enabled, brandOrder, updatedAt: new Date() } },
+      { new: true, upsert: true }
+    );
+    res.json(doc);
+  } catch (err) {
+    console.error("ranking-config PUT failed:", err);
+    res.status(500).json({ error: "Failed to save config" });
+  }
+});
+
+// ==========================================
+// 🪙 LOYALTY COINS CONFIG & ANALYTICS API
+// ==========================================
+app.get("/coin-config", async (_req, res) => {
+  try {
+    const config = await getCoinConfig();
+    res.json(config);
+  } catch (err) {
+    console.error("coin-config GET failed:", err);
+    res.status(500).json({ error: "Failed to fetch coin config" });
+  }
+});
+
+app.put("/coin-config", requireAdmin, async (req, res) => {
+  try {
+    const normalized = normalizeCoinConfig({ ...(req.body || {}), updatedAt: new Date() });
+    const doc = await CoinConfig.findOneAndUpdate(
+      { singleton: 'main' },
+      { $set: normalized },
+      { new: true, upsert: true }
+    ).lean();
+    const clean = normalizeCoinConfig(doc);
+    coinConfigCache = { data: clean, expiresAt: Date.now() + 60 * 1000 };
+    res.json(clean);
+  } catch (err) {
+    console.error("coin-config PUT failed:", err);
+    res.status(500).json({ error: "Failed to save coin config" });
+  }
+});
+
+app.get("/admin/coins/analytics", requireAdmin, async (req, res) => {
+  try {
     const range = String(req.query.range || 'all').toLowerCase();
     const now = new Date();
     let sinceDate = null;
