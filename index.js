@@ -292,6 +292,7 @@ const shopSchema = new mongoose.Schema({
   },
   fssai: { type: String, default: "" },
   gst: { type: String, default: "" },
+  gstBillingMode: { type: String, enum: ['NONE', 'REGULAR', 'COMPOSITION'], default: 'NONE' },
   panNumber: { type: String, default: "" },
   upiId: { type: String, default: "" },
   rating: { type: Number, default: 5.0 },
@@ -322,6 +323,8 @@ const shopSchema = new mongoose.Schema({
     stockCount: { type: Number, default: 0 },
     minStockLevel: { type: Number, default: 5 },
     expiryDate: { type: Date, default: null },
+    gstRate: { type: Number, default: null },
+    hsnCode: { type: String, default: '' },
     inStock: { type: Boolean, default: true },
     isFeatured: { type: Boolean, default: false },
     featuredRank: { type: Number, default: 999 },
@@ -344,6 +347,8 @@ const shopSchema = new mongoose.Schema({
       stockCount: { type: Number, default: 0 },
       minStockLevel: { type: Number, default: 5 },
       expiryDate: { type: Date, default: null },
+      gstRate: { type: Number, default: null },
+      hsnCode: { type: String, default: '' },
       inStock: { type: Boolean, default: true },
       emoji: { type: String, default: '🛒' },
       createdAt: { type: Date, default: Date.now },
@@ -468,6 +473,8 @@ const masterProductSchema = new mongoose.Schema({
   subCategory: { type: String, default: "" },
   extraCategories: { type: [String], default: [] },
   extraSubCategories: { type: [String], default: [] },
+  gstRate: { type: Number, default: null },
+  hsnCode: { type: String, default: "" },
   isActive: { type: Boolean, default: true },
   relatedProducts: [{ type: mongoose.Schema.Types.ObjectId, ref: 'MasterProduct' }],
   substitutes: [{ type: mongoose.Schema.Types.ObjectId, ref: 'MasterProduct' }]
@@ -489,7 +496,7 @@ masterProductSchema.index(
 masterProductSchema.index({ name: 'text', brand: 'text', searchTags: 'text' });
 const MasterProduct = mongoose.model("MasterProduct", masterProductSchema);
 
-const SHOP_PRODUCT_POPULATE_SELECT = 'name brand category subCategory extraCategories extraSubCategories mrp qnty emoji image isVeg itemGroupId barcode searchTags';
+const SHOP_PRODUCT_POPULATE_SELECT = 'name brand category subCategory extraCategories extraSubCategories mrp qnty emoji image isVeg itemGroupId barcode searchTags gstRate hsnCode';
 
 // Shared duplicate-barcode guard helpers for all MasterProduct write routes
 const findBarcodeConflict = async (rawBarcode, excludeProductId = null) => {
@@ -735,6 +742,26 @@ const orderSchema = new mongoose.Schema({
   cashierId: { type: String, default: '' },
   totalCost: { type: Number, default: 0 },
   costedRevenue: { type: Number, default: 0 },
+  gstSummary: {
+    enabled: { type: Boolean, default: false },
+    mode: { type: String, enum: ['NONE', 'REGULAR', 'COMPOSITION'], default: 'NONE' },
+    gstin: { type: String, default: '' },
+    taxableAmount: { type: Number, default: 0 },
+    cgstAmount: { type: Number, default: 0 },
+    sgstAmount: { type: Number, default: 0 },
+    totalGstAmount: { type: Number, default: 0 },
+    slabs: {
+      type: [{
+        rate: Number,
+        taxableAmount: Number,
+        cgstAmount: Number,
+        sgstAmount: Number,
+        totalTax: Number,
+        _id: false,
+      }],
+      default: [],
+    },
+  },
   posReturn: {
     status: { type: String, enum: ['none', 'partial', 'full', 'void'], default: 'none' },
     returnedAmount: { type: Number, default: 0 },
@@ -1018,6 +1045,120 @@ async function getTodayKhataCollectionsForShop(shopId, dateKey) {
     else if (t.type === 'PAYMENT_UPI') upi = round2(upi + (Number(t.amount) || 0));
   }
   return { cash, upi };
+}
+
+// 🧾 SMART CATEGORY GST DEFAULTS & REVERSE MRP-INCLUSIVE TAX CALCULATOR (Phase 4B)
+function inferDefaultGstByCategory(category = '', subCategory = '', name = '') {
+  const hay = `${category} ${subCategory} ${name}`.toLowerCase();
+  if (/(fresh|vegetable|fruit|sabzi|tomato|potato|onion|banana|apple|egg|bread|milk|curd|dahi|paneer loose|salt\b)/i.test(hay)) {
+    return { gstRate: 0, hsnCode: '0701' };
+  }
+  if (/(personal|cosmetic|shampoo|soap|detergent|clean|toilet|toothpaste|brush|deodorant|cream|chocolate|cold drink|cola|soda|pepsi|coke|sprite)/i.test(hay)) {
+    return { gstRate: 18, hsnCode: '3401' };
+  }
+  if (/(biscuit|namkeen|chips|snack|noodle|maggi|beverage|juice|jam|ketchup|sauce|ghee|butter|cheese|paneer)/i.test(hay)) {
+    return { gstRate: 12, hsnCode: '2106' };
+  }
+  if (/(atta|flour|rice|dal|pulse|sugar|tea|coffee|spice|masala|oil|mustard|sunflower|kirana|grocery|staple|dry fruit)/i.test(hay)) {
+    return { gstRate: 5, hsnCode: '1006' };
+  }
+  return { gstRate: 5, hsnCode: '2106' };
+}
+
+function resolveItemGstMeta({ itemGstRate, itemHsnCode, masterGstRate, masterHsnCode, category = '', subCategory = '', name = '' }) {
+  const fallback = inferDefaultGstByCategory(category, subCategory, name);
+  const gstRate = (itemGstRate !== null && itemGstRate !== undefined && itemGstRate !== '' && Number.isFinite(Number(itemGstRate)))
+    ? Number(itemGstRate)
+    : ((masterGstRate !== null && masterGstRate !== undefined && masterGstRate !== '' && Number.isFinite(Number(masterGstRate)))
+      ? Number(masterGstRate)
+      : fallback.gstRate);
+  const hsnCode = String(itemHsnCode || masterHsnCode || fallback.hsnCode || '').trim().toUpperCase().slice(0, 12);
+  return { gstRate: Math.max(0, Math.min(28, gstRate)), hsnCode };
+}
+
+function computeInclusiveGstSummary(items = [], finalPayableAmount = 0, gstMode = 'NONE', shopGstin = '') {
+  const mode = ['REGULAR', 'COMPOSITION'].includes(String(gstMode || '').toUpperCase())
+    ? String(gstMode).toUpperCase()
+    : 'NONE';
+
+  if (mode === 'NONE') {
+    return { items, gstSummary: { enabled: false, mode: 'NONE', gstin: '', taxableAmount: 0, cgstAmount: 0, sgstAmount: 0, totalGstAmount: 0, slabs: [] } };
+  }
+  if (mode === 'COMPOSITION') {
+    return {
+      items,
+      gstSummary: {
+        enabled: true,
+        mode: 'COMPOSITION',
+        gstin: String(shopGstin || '').trim(),
+        taxableAmount: round2(finalPayableAmount),
+        cgstAmount: 0,
+        sgstAmount: 0,
+        totalGstAmount: 0,
+        slabs: [],
+      },
+    };
+  }
+
+  const grossSum = items.reduce((s, it) => s + round2((Number(it.price ?? it.sellingPrice ?? 0)) * (Number(it.qty) || 1)), 0);
+  const ratio = grossSum > 0 ? Math.max(0, Number(finalPayableAmount) / grossSum) : 1;
+
+  let taxableTotal = 0;
+  let cgstTotal = 0;
+  let sgstTotal = 0;
+  let allocatedRunning = 0;
+  const slabMap = new Map();
+
+  const enrichedItems = items.map((it, idx) => {
+    const lineGross = round2((Number(it.price ?? it.sellingPrice ?? 0)) * (Number(it.qty) || 1));
+    const isLast = idx === items.length - 1;
+    const netLine = isLast
+      ? Math.max(0, round2(Number(finalPayableAmount) - allocatedRunning))
+      : round2(lineGross * ratio);
+    if (!isLast) allocatedRunning = round2(allocatedRunning + netLine);
+
+    const rate = Math.max(0, Number(it.gstRate) || 0);
+    const hsnCode = String(it.hsnCode || '').trim();
+    const taxable = rate > 0 ? round2(netLine / (1 + rate / 100)) : netLine;
+    const totalTax = round2(netLine - taxable);
+    const cgst = round2(totalTax / 2);
+    const sgst = round2(totalTax - cgst);
+
+    taxableTotal = round2(taxableTotal + taxable);
+    cgstTotal = round2(cgstTotal + cgst);
+    sgstTotal = round2(sgstTotal + sgst);
+
+    const existingSlab = slabMap.get(rate) || { rate, taxableAmount: 0, cgstAmount: 0, sgstAmount: 0, totalTax: 0 };
+    existingSlab.taxableAmount = round2(existingSlab.taxableAmount + taxable);
+    existingSlab.cgstAmount = round2(existingSlab.cgstAmount + cgst);
+    existingSlab.sgstAmount = round2(existingSlab.sgstAmount + sgst);
+    existingSlab.totalTax = round2(existingSlab.totalTax + totalTax);
+    slabMap.set(rate, existingSlab);
+
+    return {
+      ...it,
+      gstRate: rate,
+      hsnCode,
+      taxableAmount: taxable,
+      cgstAmount: cgst,
+      sgstAmount: sgst,
+    };
+  });
+
+  const slabs = Array.from(slabMap.values()).sort((a, b) => a.rate - b.rate);
+  return {
+    items: enrichedItems,
+    gstSummary: {
+      enabled: true,
+      mode: 'REGULAR',
+      gstin: String(shopGstin || '').trim(),
+      taxableAmount: taxableTotal,
+      cgstAmount: cgstTotal,
+      sgstAmount: sgstTotal,
+      totalGstAmount: round2(cgstTotal + sgstTotal),
+      slabs,
+    },
+  };
 }
 
 // 💬 In-App WhatsApp-Style "Shop Chat & Quick Replacement" Message Schema
@@ -2893,7 +3034,7 @@ const computeTrustedTotal = async (shopId, items, coinsUsed) => {
 
       if (neededPids.size > 0) {
         const masterDocs = await MasterProduct.find({ _id: { $in: Array.from(neededPids) } })
-          .select('name image qnty brand emoji mrp')
+          .select('name image qnty brand category subCategory emoji mrp gstRate hsnCode')
           .lean();
         for (const doc of masterDocs) {
           productMap.set(doc._id.toString(), doc);
@@ -2910,6 +3051,8 @@ const computeTrustedTotal = async (shopId, items, coinsUsed) => {
             isOpen: 1,
             acceptsPreOrders: 1,
             upiId: 1,
+            gst: 1,
+            gstBillingMode: 1,
             deliveryEnabledByAdmin: 1,
             deliveryActive: 1,
             deliveryFee: 1,
@@ -2928,7 +3071,7 @@ const computeTrustedTotal = async (shopId, items, coinsUsed) => {
         ).lean(),
         neededPids.size > 0
           ? MasterProduct.find({ _id: { $in: Array.from(neededPids) } })
-            .select('name image qnty brand emoji mrp')
+            .select('name image qnty brand category subCategory emoji mrp gstRate hsnCode')
             .lean()
           : []
       ]);
@@ -3040,11 +3183,22 @@ const computeTrustedTotal = async (shopId, items, coinsUsed) => {
     }
     const price = Number(inv.sellingPrice) || Number(inv.product?.mrp) || 0;
     itemTotal += price * qty;
+    const gstMeta = resolveItemGstMeta({
+      itemGstRate: inv.gstRate,
+      itemHsnCode: inv.hsnCode,
+      masterGstRate: inv.product?.gstRate,
+      masterHsnCode: inv.product?.hsnCode,
+      category: inv.product?.category || '',
+      subCategory: inv.product?.subCategory || '',
+      name: line.name || inv.product?.name || '',
+    });
     trustedItems.push({
       productId: pid,
       name: line.name || inv.product?.name || "",
       qty,
       price,
+      gstRate: gstMeta.gstRate,
+      hsnCode: gstMeta.hsnCode,
       // Snapshot display metadata so the order card can render images later
       // even if the master catalog item is renamed / removed.
       image: inv.product?.image || "",
@@ -3272,12 +3426,19 @@ app.post("/orders", requireUser, async (req, res) => {
     const initialStatus = "Pending"; // server-controlled — never trust client
 
     const finalOrderAmount = Math.max(0, Number((finalAmount + safeDeliveryFee).toFixed(2)));
+    const onlineGst = computeInclusiveGstSummary(
+      trustedItems,
+      finalAmount,
+      shop.gstBillingMode || 'NONE',
+      shop.gst || ''
+    );
 
     const o = new Order({
       ...body,
       userId,
-      items: trustedItems,
+      items: onlineGst.items,
       totalAmount: finalOrderAmount,
+      gstSummary: onlineGst.gstSummary,
       deliveryFee: safeDeliveryFee,
       fulfillmentType: isDelivery ? 'DELIVERY' : 'PICKUP',
       deliveryAddress: isDelivery ? sanitizedDeliveryAddress : undefined,
@@ -7189,7 +7350,7 @@ app.post("/shops/:shopId/inventory", requireShop, async (req, res) => {
     if (req.shop._id.toString() !== req.params.shopId) {
       return res.status(403).json({ error: "Cannot edit another shop's inventory" });
     }
-    const { productId, sellingPrice, purchasePrice, inStock, isFeatured, featuredRank, stockCount, expiryDate, minStockLevel } = req.body;
+    const { productId, sellingPrice, purchasePrice, inStock, isFeatured, featuredRank, stockCount, expiryDate, minStockLevel, gstRate, hsnCode } = req.body;
     if (!productId || !mongoose.isValidObjectId(productId)) {
       return res.status(400).json({ error: "Valid productId required." });
     }
@@ -7226,6 +7387,25 @@ app.post("/shops/:shopId/inventory", requireShop, async (req, res) => {
       const parsedMin = Math.max(0, Math.round(Number(minStockLevel) || 0));
       minStockVal = parsedMin;
     }
+    let hasGstUpdate = false;
+    let gstRateVal = null;
+    if (gstRate !== undefined) {
+      hasGstUpdate = true;
+      if (gstRate === null || gstRate === '') {
+        gstRateVal = null;
+      } else {
+        const parsedGst = Number(gstRate);
+        if (Number.isFinite(parsedGst) && parsedGst >= 0 && parsedGst <= 28) {
+          gstRateVal = parsedGst;
+        }
+      }
+    }
+    let hasHsnUpdate = false;
+    let hsnVal = '';
+    if (hsnCode !== undefined) {
+      hasHsnUpdate = true;
+      hsnVal = String(hsnCode || '').trim().toUpperCase().slice(0, 12);
+    }
     let stockCountVal;
     if (stockCount !== undefined && stockCount !== null && stockCount !== '') {
       const parsedStock = round3(Number(stockCount));
@@ -7249,6 +7429,8 @@ app.post("/shops/:shopId/inventory", requireShop, async (req, res) => {
       if (costVal !== undefined) updateData[`inventory.${existingIndex}.purchasePrice`] = costVal;
       if (hasExpiryUpdate) updateData[`inventory.${existingIndex}.expiryDate`] = expiryVal;
       if (minStockVal !== undefined) updateData[`inventory.${existingIndex}.minStockLevel`] = minStockVal;
+      if (hasGstUpdate) updateData[`inventory.${existingIndex}.gstRate`] = gstRateVal;
+      if (hasHsnUpdate) updateData[`inventory.${existingIndex}.hsnCode`] = hsnVal;
       if (stockCountVal !== undefined) {
         updateData[`inventory.${existingIndex}.stockCount`] = stockCountVal;
         if (isStockMode && stockCountVal === 0) {
@@ -7287,6 +7469,8 @@ app.post("/shops/:shopId/inventory", requireShop, async (req, res) => {
             stockCount: initStock,
             minStockLevel: minStockVal !== undefined ? minStockVal : 5,
             ...(hasExpiryUpdate ? { expiryDate: expiryVal } : {}),
+            ...(hasGstUpdate ? { gstRate: gstRateVal } : {}),
+            ...(hasHsnUpdate ? { hsnCode: hsnVal } : {}),
             inStock: initInStock,
             isFeatured: Boolean(isFeatured),
             featuredRank: featuredRank !== undefined ? Number(featuredRank) : 999,
@@ -7304,6 +7488,8 @@ app.post("/shops/:shopId/inventory", requireShop, async (req, res) => {
       ...(costVal !== undefined ? { purchasePrice: costVal } : {}),
       ...(hasExpiryUpdate ? { expiryDate: expiryVal } : {}),
       ...(minStockVal !== undefined ? { minStockLevel: minStockVal } : {}),
+      ...(hasGstUpdate ? { gstRate: gstRateVal } : {}),
+      ...(hasHsnUpdate ? { hsnCode: hsnVal } : {}),
       stockCount: resolvedStockCount,
       inStock: resolvedInStock !== undefined ? resolvedInStock : true,
       isFeatured: isFeatured !== undefined ? Boolean(isFeatured) : false,
@@ -8313,20 +8499,27 @@ app.post("/shops/:shopId/pos-bills", requireShop, async (req, res) => {
     const cashierName = String(req.body?.cashierName || "Owner").trim().slice(0, 60) || "Owner";
     const cashierId = String(req.body?.cashierId || "owner").trim().slice(0, 60) || "owner";
 
-    // Build fast costPrice lookup from shop's inventory & localBarcodeCatalog
+    // Build fast costPrice + GST lookup from shop's inventory & localBarcodeCatalog
     const costLookup = new Map();
+    const invMetaLookup = new Map();
     const shopCostDoc = await Shop.findById(req.params.shopId)
-      .select('inventory.product inventory.purchasePrice localBarcodeCatalog._id localBarcodeCatalog.purchasePrice')
+      .select('gst gstBillingMode inventory.product inventory.purchasePrice inventory.gstRate inventory.hsnCode localBarcodeCatalog._id localBarcodeCatalog.purchasePrice localBarcodeCatalog.gstRate localBarcodeCatalog.hsnCode')
       .lean();
     for (const inv of (shopCostDoc?.inventory || [])) {
-      if (inv?.product && Number(inv.purchasePrice) > 0) {
-        costLookup.set(String(inv.product), round2(inv.purchasePrice));
+      if (!inv?.product) continue;
+      const pidStr = String(inv.product);
+      if (Number(inv.purchasePrice) > 0) {
+        costLookup.set(pidStr, round2(inv.purchasePrice));
       }
+      invMetaLookup.set(pidStr, { gstRate: inv.gstRate, hsnCode: inv.hsnCode });
     }
     for (const lb of (shopCostDoc?.localBarcodeCatalog || [])) {
-      if (lb?._id && Number(lb.purchasePrice) > 0) {
-        costLookup.set(String(lb._id), round2(lb.purchasePrice));
+      if (!lb?._id) continue;
+      const lbStr = String(lb._id);
+      if (Number(lb.purchasePrice) > 0) {
+        costLookup.set(lbStr, round2(lb.purchasePrice));
       }
+      invMetaLookup.set(lbStr, { gstRate: lb.gstRate, hsnCode: lb.hsnCode });
     }
 
     let mrpTotal = 0;
@@ -8346,6 +8539,13 @@ app.post("/shops/:shopId/pos-bills", requireShop, async (req, res) => {
       const resolvedCost = (Number.isFinite(reqCost) && reqCost > 0)
         ? round2(reqCost)
         : (pid && costLookup.has(pid) ? costLookup.get(pid) : 0);
+      const shopMetaGst = pid ? invMetaLookup.get(pid) : (line.productId ? invMetaLookup.get(String(line.productId)) : null);
+      const itemGstMeta = resolveItemGstMeta({
+        itemGstRate: line.gstRate ?? shopMetaGst?.gstRate,
+        itemHsnCode: line.hsnCode || shopMetaGst?.hsnCode,
+        category: line.category || '',
+        name: line.name || '',
+      });
 
       mrpTotal += round2(unitMrp * qty);
       itemSubtotal += round2(unitPrice * qty);
@@ -8366,6 +8566,8 @@ app.post("/shops/:shopId/pos-bills", requireShop, async (req, res) => {
         price: unitPrice,
         sellingPrice: unitPrice,
         costPrice: resolvedCost,
+        gstRate: itemGstMeta.gstRate,
+        hsnCode: itemGstMeta.hsnCode,
         qty,
       });
     }
@@ -8515,6 +8717,12 @@ app.post("/shops/:shopId/pos-bills", requireShop, async (req, res) => {
     const invoiceNumber = await allocateNextPosInvoiceNumber(req.shop._id, now);
     const discountRatio = itemSubtotal > 0 ? Math.max(0, Math.min(1, finalTotal / itemSubtotal)) : 1;
     const adjustedCostedRevenue = round2(rawCostedRevenue * discountRatio);
+    const posGst = computeInclusiveGstSummary(
+      verifiedItems,
+      finalTotal,
+      shopCostDoc?.gstBillingMode || req.shop.gstBillingMode || 'NONE',
+      shopCostDoc?.gst || req.shop.gst || ''
+    );
 
     const posOrder = await Order.create({
       orderSource: "POS",
@@ -8524,11 +8732,12 @@ app.post("/shops/:shopId/pos-bills", requireShop, async (req, res) => {
       cashierId,
       totalCost: rawTotalCost,
       costedRevenue: adjustedCostedRevenue,
+      gstSummary: posGst.gstSummary,
       userId: customerUser ? customerUser._id : null,
       shopId: req.shop._id,
       customerName: customerUser?.name || cleanName || "Walk-in Customer",
       customerPhone: cleanPhone,
-      items: verifiedItems,
+      items: posGst.items,
       mrpTotal: round2(mrpTotal),
       discountAmount: totalDiscount,
       savingsAmount: totalSavings,
@@ -8701,16 +8910,16 @@ app.get("/shops/:shopId/pos-sync", requireShop, async (req, res) => {
 
     const [shopDoc, khataAccounts, recentPosBills, todayRegister, todayKhataCollections, suppliers] = await Promise.all([
       Shop.findById(req.params.shopId)
-        .select('name phone pincode fullAddress fssai gst upiId inventoryMode canUseCounterPos canUseBarcodeScanner coinsRedeemEnabled coinsEarnEnabled posInvoiceConfig +ownerPosPinHash posStaff inventory.product inventory.sellingPrice inventory.purchasePrice inventory.stockCount inventory.minStockLevel inventory.expiryDate inventory.inStock localBarcodeCatalog')
+        .select('name phone pincode fullAddress fssai gst gstBillingMode upiId inventoryMode canUseCounterPos canUseBarcodeScanner coinsRedeemEnabled coinsEarnEnabled posInvoiceConfig +ownerPosPinHash posStaff inventory.product inventory.sellingPrice inventory.purchasePrice inventory.stockCount inventory.minStockLevel inventory.expiryDate inventory.gstRate inventory.hsnCode inventory.inStock localBarcodeCatalog')
         .select('+posStaff.pinHash')
-        .populate('inventory.product', 'name brand category qnty mrp emoji image barcode searchTags')
+        .populate('inventory.product', 'name brand category subCategory qnty mrp emoji image barcode searchTags gstRate hsnCode')
         .lean(),
       KhataAccount.find({ shopId: req.params.shopId })
         .select('_id customerPhone customerName currentBalance totalCreditGiven totalSettled creditLimit lastTransactionAt')
         .lean(),
       Order.find(billQuery)
         .populate('userId', 'name phone coins')
-        .populate('shopId', 'name phone pincode fullAddress fssai gst upiId')
+        .populate('shopId', 'name phone pincode fullAddress fssai gst gstBillingMode upiId')
         .sort({ createdAt: -1 })
         .limit(hasSince ? 120 : 60)
         .lean(),
@@ -8727,6 +8936,15 @@ app.get("/shops/:shopId/pos-sync", requireShop, async (req, res) => {
       .filter(inv => inv && inv.product && inv.product._id)
       .map(inv => {
         const p = inv.product;
+        const resolvedGst = resolveItemGstMeta({
+          itemGstRate: inv.gstRate,
+          itemHsnCode: inv.hsnCode,
+          masterGstRate: p.gstRate,
+          masterHsnCode: p.hsnCode,
+          category: p.category || '',
+          subCategory: p.subCategory || '',
+          name: p.name || '',
+        });
         return {
           productId: String(p._id),
           name: p.name || '',
@@ -8743,12 +8961,20 @@ app.get("/shops/:shopId/pos-sync", requireShop, async (req, res) => {
           stockCount: Number(inv.stockCount) || 0,
           minStockLevel: Number(inv.minStockLevel ?? 5),
           expiryDate: inv.expiryDate || null,
+          gstRate: resolvedGst.gstRate,
+          hsnCode: resolvedGst.hsnCode,
           inStock: inv.inStock !== false,
         };
       });
 
     for (const lb of (shopDoc.localBarcodeCatalog || [])) {
       if (!lb?._id || !lb?.barcode) continue;
+      const resolvedGst = resolveItemGstMeta({
+        itemGstRate: lb.gstRate,
+        itemHsnCode: lb.hsnCode,
+        category: lb.category || '',
+        name: lb.name || '',
+      });
       inventory.push({
         productId: String(lb._id),
         name: lb.name || '',
@@ -8765,6 +8991,8 @@ app.get("/shops/:shopId/pos-sync", requireShop, async (req, res) => {
         stockCount: Number(lb.stockCount) || 0,
         minStockLevel: Number(lb.minStockLevel ?? 5),
         expiryDate: lb.expiryDate || null,
+        gstRate: resolvedGst.gstRate,
+        hsnCode: resolvedGst.hsnCode,
         inStock: lb.inStock !== false,
         isLocalBarcodeItem: true,
       });
@@ -8781,6 +9009,7 @@ app.get("/shops/:shopId/pos-sync", requireShop, async (req, res) => {
         fullAddress: shopDoc.fullAddress,
         fssai: shopDoc.fssai,
         gst: shopDoc.gst,
+        gstBillingMode: shopDoc.gstBillingMode || 'NONE',
         upiId: shopDoc.upiId,
         inventoryMode: shopDoc.inventoryMode || 'manual',
         canUseCounterPos: Boolean(shopDoc.canUseCounterPos),
@@ -9202,14 +9431,38 @@ app.post("/shops/:shopId/pos-bills/:orderId/return", requireShop, async (req, re
       }
     }
 
-    // 3. Persist return metadata on Order & reverse cost/profit if tracked
+    // 3. Persist return metadata on Order & reverse cost/profit + GST if tracked
     if (returnType === 'void' || isFullReturn) {
       order.totalCost = 0;
       order.costedRevenue = 0;
-    } else if (Number(order.totalCost) > 0 && Number(order.totalAmount) > 0) {
+      if (order.gstSummary?.enabled) {
+        order.gstSummary.taxableAmount = 0;
+        order.gstSummary.cgstAmount = 0;
+        order.gstSummary.sgstAmount = 0;
+        order.gstSummary.totalGstAmount = 0;
+        order.gstSummary.slabs = [];
+      }
+    } else if (Number(order.totalAmount) > 0) {
       const remainingFraction = Math.max(0, 1 - (computedRefund / Number(order.totalAmount)));
-      order.totalCost = round2(Number(order.totalCost) * remainingFraction);
-      order.costedRevenue = round2(Number(order.costedRevenue || 0) * remainingFraction);
+      if (Number(order.totalCost) > 0) {
+        order.totalCost = round2(Number(order.totalCost) * remainingFraction);
+        order.costedRevenue = round2(Number(order.costedRevenue || 0) * remainingFraction);
+      }
+      if (order.gstSummary?.enabled) {
+        order.gstSummary.taxableAmount = round2(Number(order.gstSummary.taxableAmount || 0) * remainingFraction);
+        order.gstSummary.cgstAmount = round2(Number(order.gstSummary.cgstAmount || 0) * remainingFraction);
+        order.gstSummary.sgstAmount = round2(Number(order.gstSummary.sgstAmount || 0) * remainingFraction);
+        order.gstSummary.totalGstAmount = round2(order.gstSummary.cgstAmount + order.gstSummary.sgstAmount);
+        if (Array.isArray(order.gstSummary.slabs)) {
+          order.gstSummary.slabs = order.gstSummary.slabs.map(sl => ({
+            rate: sl.rate,
+            taxableAmount: round2(Number(sl.taxableAmount || 0) * remainingFraction),
+            cgstAmount: round2(Number(sl.cgstAmount || 0) * remainingFraction),
+            sgstAmount: round2(Number(sl.sgstAmount || 0) * remainingFraction),
+            totalTax: round2(Number(sl.totalTax || 0) * remainingFraction),
+          }));
+        }
+      }
     }
 
     order.posReturn = {
@@ -9256,7 +9509,7 @@ app.get("/public/bill/:orderId", async (req, res) => {
       return res.status(400).json({ error: "Invalid bill link." });
     }
     const order = await Order.findById(req.params.orderId)
-      .populate("shopId", "name shopImage phone fullAddress operatingHours pincode fssai gst rating totalReviews isOpen acceptsPreOrders upiId")
+      .populate("shopId", "name shopImage phone fullAddress operatingHours pincode fssai gst gstBillingMode rating totalReviews isOpen acceptsPreOrders upiId")
       .populate("userId", "name phone coins primaryShop")
       .lean();
 
@@ -9331,6 +9584,7 @@ app.get("/public/bill/:orderId", async (req, res) => {
       discountAmount: round2(order.discountAmount),
       savingsAmount: round2(order.savingsAmount),
       totalAmount: round2(order.totalAmount),
+      gstSummary: order.gstSummary || null,
       coinsUsed: Number(order.coinsUsed || 0),
       coinsEarned: Number(order.coinsEarned || 0),
       convertedToOnlineUser: Boolean(order.convertedToOnlineUser),
@@ -10840,7 +11094,7 @@ app.post("/shops/:id/upload-image", requireShop, upload.single('shopImage'), asy
 // password, serviceablePincodes etc. need admin intervention.
 const SHOP_SELF_WRITABLE = [
   'name', 'ownerName', 'fullAddress', 'operatingHours', 'shopImage',
-  'isOpen', 'acceptsPreOrders', 'isAcceptingOrders', 'fssai', 'gst', 'panNumber', 'upiId',
+  'isOpen', 'acceptsPreOrders', 'isAcceptingOrders', 'fssai', 'gst', 'gstBillingMode', 'panNumber', 'upiId',
   'inventoryMode',
   'deliveryActive', 'deliveryMinOrder', 'deliveryFee',
   'deliveryMaxDistanceKm', 'deliveryEstimatedMins',
@@ -11127,7 +11381,7 @@ const MASTER_PRODUCT_WRITABLE = [
   'name', 'brand', 'category', 'mrp', 'qnty', 'emoji', 'image', 'searchTags',
   'description', 'ingredients', 'manufacturer', 'manufactureraddress',
   'energy', 'protein', 'carbs', 'sugar', 'fat', 'isVeg', 'itemGroupId',
-  'barcode', 'originalPosName', 'section', 'subCategory', 'extraCategories', 'extraSubCategories', 'isActive',
+  'barcode', 'originalPosName', 'section', 'subCategory', 'extraCategories', 'extraSubCategories', 'gstRate', 'hsnCode', 'isActive',
   'relatedProducts', 'substitutes',
 ];
 // In-memory cache for the full unfiltered master catalog (invalidated on any create/edit/delete/barcode-link)
@@ -13295,6 +13549,383 @@ app.post("/shops/:shopId/purchases", requireShop, async (req, res) => {
         }
       } catch { /* fall through */ }
     }
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ==========================================
+// 📊 OWNER & CA REPORTS / GSTR-1 / DEAD STOCK ANALYTICS (Phase 4B)
+// ==========================================
+app.get("/shops/:shopId/reports/overview", requireShop, async (req, res) => {
+  try {
+    if (req.shop._id.toString() !== req.params.shopId) {
+      return res.status(403).json({ error: "Not your shop" });
+    }
+    const nowKey = getIstDateKey();
+    const defaultFrom = `${nowKey.slice(0, 7)}-01`;
+    const fromKey = /^\d{4}-\d{2}-\d{2}$/.test(String(req.query?.from || '')) ? String(req.query.from) : defaultFrom;
+    const toKey = /^\d{4}-\d{2}-\d{2}$/.test(String(req.query?.to || '')) ? String(req.query.to) : nowKey;
+    const sourceFilter = String(req.query?.source || 'BOTH').toUpperCase();
+
+    const { start } = getIstDateKeyBounds(fromKey);
+    const { end } = getIstDateKeyBounds(toKey);
+
+    const orderQuery = {
+      shopId: req.shop._id,
+      createdAt: { $gte: start, $lte: end },
+      status: { $not: /cancel|reject|void/i },
+      'posReturn.status': { $ne: 'void' },
+    };
+    if (sourceFilter === 'POS') orderQuery.orderSource = 'POS';
+    else if (sourceFilter === 'ONLINE') orderQuery.orderSource = { $ne: 'POS' };
+
+    const [orders, purchases, registers, shopDoc] = await Promise.all([
+      Order.find(orderQuery)
+        .populate('userId', 'name phone')
+        .sort({ createdAt: -1 })
+        .lean(),
+      PurchaseInvoice.find({
+        shopId: req.shop._id,
+        invoiceDate: { $gte: start, $lte: end },
+      }).sort({ invoiceDate: -1 }).lean(),
+      CashRegisterSession.find({
+        shopId: req.shop._id,
+        dateKey: { $gte: fromKey, $lte: toKey },
+      }).sort({ dateKey: -1 }).lean(),
+      Shop.findById(req.shop._id)
+        .select('name gst gstBillingMode inventory.product inventory.sellingPrice inventory.purchasePrice inventory.stockCount inventory.inStock inventory.gstRate inventory.hsnCode localBarcodeCatalog')
+        .populate('inventory.product', 'name brand category subCategory qnty mrp gstRate hsnCode')
+        .lean(),
+    ]);
+
+    const shopGstMode = shopDoc?.gstBillingMode || 'NONE';
+    const shopGstin = shopDoc?.gst || '';
+
+    // Build quick lookup from Shop inventory & MasterProduct for legacy/untagged orders
+    const invMetaMap = new Map();
+    for (const inv of (shopDoc?.inventory || [])) {
+      if (!inv?.product?._id) continue;
+      invMetaMap.set(String(inv.product._id), {
+        name: inv.product.name || '',
+        category: inv.product.category || '',
+        subCategory: inv.product.subCategory || '',
+        purchasePrice: Number(inv.purchasePrice) || 0,
+        gstRate: inv.gstRate,
+        masterGstRate: inv.product.gstRate,
+        hsnCode: inv.hsnCode || inv.product.hsnCode || '',
+      });
+    }
+    for (const lb of (shopDoc?.localBarcodeCatalog || [])) {
+      if (!lb?._id) continue;
+      invMetaMap.set(String(lb._id), {
+        name: lb.name || '',
+        category: lb.category || '',
+        subCategory: '',
+        purchasePrice: Number(lb.purchasePrice) || 0,
+        gstRate: lb.gstRate,
+        masterGstRate: null,
+        hsnCode: lb.hsnCode || '',
+      });
+    }
+
+    let totalSales = 0;
+    let posSales = 0;
+    let onlineSales = 0;
+    let posCount = 0;
+    let onlineCount = 0;
+    let taxableTotal = 0;
+    let cgstTotal = 0;
+    let sgstTotal = 0;
+    let gstTotal = 0;
+    let estimatedProfit = 0;
+    let costedSales = 0;
+
+    const hsnMap = new Map();
+    const slabMap = new Map();
+    const itemSalesMap = new Map();
+    const soldProductIds = new Set();
+    const salesRows = [];
+
+    for (const o of orders) {
+      const grossAmt = Number(o.totalAmount) || 0;
+      const retAmt = Math.max(0, Number(o.posReturn?.returnedAmount || 0));
+      const netAmt = Math.max(0, round2(grossAmt - retAmt));
+      const retFactor = grossAmt > 0 ? Math.max(0, netAmt / grossAmt) : 0;
+      const isPos = o.orderSource === 'POS';
+
+      totalSales = round2(totalSales + netAmt);
+      if (isPos) {
+        posSales = round2(posSales + netAmt);
+        posCount += 1;
+      } else {
+        onlineSales = round2(onlineSales + netAmt);
+        onlineCount += 1;
+      }
+
+      // Order-level profit
+      let orderCost = Number(o.totalCost || 0);
+      let orderCostedRev = Number(o.costedRevenue || 0);
+      if (orderCost <= 0 && Array.isArray(o.items)) {
+        let rawSub = 0;
+        let rawC = 0;
+        let rawCR = 0;
+        for (const it of o.items) {
+          const q = Number(it?.qty) || 1;
+          const pr = Number(it?.price ?? it?.sellingPrice ?? 0);
+          const pid = String(it?.productId || '');
+          const meta = invMetaMap.get(pid);
+          const cp = Number(it?.costPrice || meta?.purchasePrice || 0);
+          rawSub += pr * q;
+          if (cp > 0) {
+            rawC += cp * q;
+            rawCR += pr * q;
+          }
+        }
+        if (rawC > 0) {
+          const discR = rawSub > 0 ? Math.max(0, Math.min(1, grossAmt / rawSub)) : 1;
+          orderCost = round2(rawC * retFactor);
+          orderCostedRev = round2(rawCR * discR * retFactor);
+        }
+      }
+      const orderProfit = orderCost > 0 ? round2(orderCostedRev - orderCost) : 0;
+      if (orderCost > 0) {
+        estimatedProfit = round2(estimatedProfit + orderProfit);
+        costedSales = round2(costedSales + orderCostedRev);
+      }
+
+      // Order-level & Item-level GST + HSN + Item Performance
+      const rawItems = Array.isArray(o.items) ? o.items : [];
+      const orderGstResult = (o.gstSummary && o.gstSummary.enabled)
+        ? o.gstSummary
+        : computeInclusiveGstSummary(
+          rawItems.map(it => {
+            const pid = String(it?.productId || '');
+            const meta = invMetaMap.get(pid);
+            const gMeta = resolveItemGstMeta({
+              itemGstRate: it?.gstRate ?? meta?.gstRate,
+              itemHsnCode: it?.hsnCode || meta?.hsnCode,
+              masterGstRate: meta?.masterGstRate,
+              category: meta?.category || '',
+              subCategory: meta?.subCategory || '',
+              name: it?.name || '',
+            });
+            return { ...it, gstRate: gMeta.gstRate, hsnCode: gMeta.hsnCode };
+          }),
+          grossAmt,
+          shopGstMode,
+          shopGstin
+        ).gstSummary;
+
+      const orderTaxable = shopGstMode === 'REGULAR'
+        ? round2((Number(orderGstResult?.taxableAmount ?? netAmt)) * (o.gstSummary?.enabled ? 1 : retFactor))
+        : netAmt;
+      const orderCgst = shopGstMode === 'REGULAR'
+        ? round2((Number(orderGstResult?.cgstAmount || 0)) * (o.gstSummary?.enabled ? 1 : retFactor))
+        : 0;
+      const orderSgst = shopGstMode === 'REGULAR'
+        ? round2((Number(orderGstResult?.sgstAmount || 0)) * (o.gstSummary?.enabled ? 1 : retFactor))
+        : 0;
+      const orderGstTotal = round2(orderCgst + orderSgst);
+
+      taxableTotal = round2(taxableTotal + orderTaxable);
+      cgstTotal = round2(cgstTotal + orderCgst);
+      sgstTotal = round2(sgstTotal + orderSgst);
+      gstTotal = round2(gstTotal + orderGstTotal);
+
+      // Item aggregation (Sales performance + HSN breakdown)
+      const itemGrossSum = rawItems.reduce((s, it) => s + ((Number(it?.price ?? it?.sellingPrice ?? 0)) * (Number(it?.qty) || 1)), 0);
+      const itemNetFactor = itemGrossSum > 0 ? (netAmt / itemGrossSum) : 1;
+
+      for (const it of rawItems) {
+        if (!it) continue;
+        const pid = String(it.productId || '');
+        if (pid) soldProductIds.add(pid);
+        const qty = Math.max(0, round3((Number(it.qty) || 1) * retFactor));
+        if (qty <= 0) continue;
+
+        const price = Number(it.price ?? it.sellingPrice ?? 0);
+        const lineNet = round2(price * (Number(it.qty) || 1) * itemNetFactor);
+        const meta = invMetaMap.get(pid);
+        const gMeta = resolveItemGstMeta({
+          itemGstRate: it.gstRate ?? meta?.gstRate,
+          itemHsnCode: it.hsnCode || meta?.hsnCode,
+          masterGstRate: meta?.masterGstRate,
+          category: meta?.category || '',
+          subCategory: meta?.subCategory || '',
+          name: it.name || '',
+        });
+
+        const lineTaxable = shopGstMode === 'REGULAR' && gMeta.gstRate > 0
+          ? round2(lineNet / (1 + gMeta.gstRate / 100))
+          : lineNet;
+        const lineTax = round2(lineNet - lineTaxable);
+        const lineCgst = round2(lineTax / 2);
+        const lineSgst = round2(lineTax - lineCgst);
+
+        // HSN Map
+        const hsnKey = `${gMeta.hsnCode || 'MISC'}::${gMeta.gstRate}`;
+        const hsnRec = hsnMap.get(hsnKey) || {
+          hsnCode: gMeta.hsnCode || 'MISC',
+          gstRate: gMeta.gstRate,
+          uqc: 'PCS',
+          totalQty: 0,
+          totalValue: 0,
+          taxableValue: 0,
+          cgstAmount: 0,
+          sgstAmount: 0,
+          totalTax: 0,
+        };
+        hsnRec.totalQty = round3(hsnRec.totalQty + qty);
+        hsnRec.totalValue = round2(hsnRec.totalValue + lineNet);
+        hsnRec.taxableValue = round2(hsnRec.taxableValue + lineTaxable);
+        hsnRec.cgstAmount = round2(hsnRec.cgstAmount + lineCgst);
+        hsnRec.sgstAmount = round2(hsnRec.sgstAmount + lineSgst);
+        hsnRec.totalTax = round2(hsnRec.totalTax + lineTax);
+        hsnMap.set(hsnKey, hsnRec);
+
+        // Slab Map
+        const slabRec = slabMap.get(gMeta.gstRate) || { rate: gMeta.gstRate, taxableValue: 0, cgstAmount: 0, sgstAmount: 0, totalTax: 0, totalValue: 0 };
+        slabRec.totalValue = round2(slabRec.totalValue + lineNet);
+        slabRec.taxableValue = round2(slabRec.taxableValue + lineTaxable);
+        slabRec.cgstAmount = round2(slabRec.cgstAmount + lineCgst);
+        slabRec.sgstAmount = round2(slabRec.sgstAmount + lineSgst);
+        slabRec.totalTax = round2(slabRec.totalTax + lineTax);
+        slabMap.set(gMeta.gstRate, slabRec);
+
+        // Item Performance Map
+        const itemKey = pid || String(it.name || 'Item').toLowerCase();
+        const ipRec = itemSalesMap.get(itemKey) || {
+          productId: pid,
+          name: it.name || 'Item',
+          qnty: it.qnty || '',
+          category: meta?.category || '',
+          qtySold: 0,
+          revenue: 0,
+          profit: 0,
+          costedRevenue: 0,
+        };
+        ipRec.qtySold = round3(ipRec.qtySold + qty);
+        ipRec.revenue = round2(ipRec.revenue + lineNet);
+        const unitCost = Number(it.costPrice || meta?.purchasePrice || 0);
+        if (unitCost > 0) {
+          ipRec.costedRevenue = round2(ipRec.costedRevenue + lineNet);
+          ipRec.profit = round2(ipRec.profit + (lineNet - round2(unitCost * qty)));
+        }
+        itemSalesMap.set(itemKey, ipRec);
+      }
+
+      salesRows.push({
+        _id: o._id,
+        date: getIstDateKey(o.createdAt),
+        createdAt: o.createdAt,
+        invoiceNumber: o.invoiceNumber || `#${String(o._id).slice(-5).toUpperCase()}`,
+        orderSource: isPos ? 'POS' : 'ONLINE',
+        customerName: o.customerName || o.userId?.name || 'Customer',
+        customerPhone: o.customerPhone || o.userId?.phone || '',
+        paymentMethod: o.paymentMethod || 'CASH',
+        taxableAmount: orderTaxable,
+        cgstAmount: orderCgst,
+        sgstAmount: orderSgst,
+        totalGstAmount: orderGstTotal,
+        returnedAmount: retAmt,
+        netTotal: netAmt,
+        profit: orderProfit,
+        itemsCount: rawItems.length,
+        itemsSummary: rawItems.slice(0, 3).map(x => `${x.qty}x ${x.name}`).join(', ') + (rawItems.length > 3 ? ` +${rawItems.length - 3}` : ''),
+      });
+    }
+
+    // Purchases & Expenses
+    let totalPurchases = 0;
+    const purchaseRows = purchases.map(p => {
+      const amt = round2(p.totalAmount || 0);
+      totalPurchases = round2(totalPurchases + amt);
+      return {
+        _id: p._id,
+        date: getIstDateKey(p.invoiceDate || p.createdAt),
+        invoiceNumber: p.invoiceNumber || 'PUR',
+        supplierName: p.supplierName || 'Direct Wholesaler',
+        paymentMode: p.paymentMode || 'CASH',
+        totalAmount: amt,
+        paidAmount: round2(p.paidAmount || 0),
+        balanceAdded: round2(p.balanceAdded || 0),
+        itemsCount: Array.isArray(p.items) ? p.items.length : 0,
+      };
+    });
+
+    let totalExpenses = 0;
+    const expenseRows = [];
+    for (const reg of registers) {
+      for (const ex of (reg.expenses || [])) {
+        const amt = round2(ex.amount || 0);
+        totalExpenses = round2(totalExpenses + amt);
+        expenseRows.push({
+          date: reg.dateKey,
+          title: ex.title,
+          category: ex.category || 'Misc',
+          paymentMode: ex.paymentMode || 'CASH',
+          amount: amt,
+          createdByCashier: ex.createdByCashier || 'Owner',
+        });
+      }
+    }
+
+    // Dead Stock (items in inventory with stock/inStock that had 0 sales in period)
+    const deadStock = [];
+    for (const inv of (shopDoc?.inventory || [])) {
+      if (!inv?.product?._id) continue;
+      const pid = String(inv.product._id);
+      const stock = Number(inv.stockCount) || 0;
+      if (!inv.inStock && stock <= 0) continue;
+      if (soldProductIds.has(pid)) continue;
+      const cost = Number(inv.purchasePrice) || 0;
+      const sell = Number(inv.sellingPrice ?? inv.product.mrp ?? 0);
+      deadStock.push({
+        productId: pid,
+        name: inv.product.name || '',
+        category: inv.product.category || '',
+        qnty: inv.product.qnty || '',
+        stockCount: stock,
+        purchasePrice: cost,
+        sellingPrice: sell,
+        lockedValue: round2((cost > 0 ? cost : sell) * (stock > 0 ? stock : 1)),
+      });
+    }
+    deadStock.sort((a, b) => b.lockedValue - a.lockedValue);
+
+    const topItems = Array.from(itemSalesMap.values()).sort((a, b) => b.revenue - a.revenue);
+    const hsnSummary = Array.from(hsnMap.values()).sort((a, b) => b.totalValue - a.totalValue);
+    const taxRateSummary = Array.from(slabMap.values()).sort((a, b) => a.rate - b.rate);
+
+    res.json({
+      range: { from: fromKey, to: toKey, source: sourceFilter },
+      shopGst: { mode: shopGstMode, gstin: shopGstin, name: shopDoc?.name || '' },
+      summary: {
+        totalSales,
+        posSales,
+        onlineSales,
+        billCount: salesRows.length,
+        posCount,
+        onlineCount,
+        taxableTotal,
+        cgstTotal,
+        sgstTotal,
+        gstTotal,
+        estimatedProfit,
+        costedSales,
+        totalPurchases,
+        totalExpenses,
+        netOperatingProfit: round2(estimatedProfit - totalExpenses),
+      },
+      salesRows: salesRows.slice(0, 500),
+      hsnSummary,
+      taxRateSummary,
+      topItems: topItems.slice(0, 100),
+      deadStock: deadStock.slice(0, 100),
+      purchaseRows: purchaseRows.slice(0, 200),
+      expenseRows: expenseRows.slice(0, 200),
+    });
+  } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });
