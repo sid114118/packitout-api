@@ -965,6 +965,31 @@ supplierPaymentSchema.index(
 );
 const SupplierPayment = mongoose.model("SupplierPayment", supplierPaymentSchema);
 
+// 💾 MONTHLY SHOP STATS ROLLUP (Phase 4C — preserves analytics after pruning old bills)
+const monthlyShopStatsSchema = new mongoose.Schema({
+  shopId: { type: mongoose.Schema.Types.ObjectId, ref: 'Shop', required: true, index: true },
+  monthKey: { type: String, required: true }, // YYYY-MM
+  posSales: { type: Number, default: 0 },
+  onlineSales: { type: Number, default: 0 },
+  totalSales: { type: Number, default: 0 },
+  billCount: { type: Number, default: 0 },
+  posCount: { type: Number, default: 0 },
+  onlineCount: { type: Number, default: 0 },
+  taxableTotal: { type: Number, default: 0 },
+  cgstTotal: { type: Number, default: 0 },
+  sgstTotal: { type: Number, default: 0 },
+  gstTotal: { type: Number, default: 0 },
+  estimatedProfit: { type: Number, default: 0 },
+  totalPurchases: { type: Number, default: 0 },
+  totalExpenses: { type: Number, default: 0 },
+  archivedOrdersCount: { type: Number, default: 0 },
+  archivedPurchasesCount: { type: Number, default: 0 },
+  archivedRegistersCount: { type: Number, default: 0 },
+  lastArchivedAt: { type: Date, default: Date.now },
+}, { timestamps: true });
+monthlyShopStatsSchema.index({ shopId: 1, monthKey: 1 }, { unique: true });
+const MonthlyShopStats = mongoose.model("MonthlyShopStats", monthlyShopStatsSchema);
+
 function hashPosPin(shopId, pin) {
   const clean = String(pin || '').trim();
   if (!clean) return '';
@@ -12300,47 +12325,6 @@ app.put("/ranking-config", requireAdmin, async (req, res) => {
     const doc = await RankingConfig.findOneAndUpdate(
       { singleton: 'main' },
       { $set: { enabled, brandOrder, updatedAt: new Date() } },
-      { new: true, upsert: true }
-    );
-    res.json(doc);
-  } catch (err) {
-    console.error("ranking-config PUT failed:", err);
-    res.status(500).json({ error: "Failed to save config" });
-  }
-});
-
-// ==========================================
-// 🪙 LOYALTY COINS CONFIG & ANALYTICS API
-// ==========================================
-app.get("/coin-config", async (_req, res) => {
-  try {
-    const config = await getCoinConfig();
-    res.json(config);
-  } catch (err) {
-    console.error("coin-config GET failed:", err);
-    res.status(500).json({ error: "Failed to fetch coin config" });
-  }
-});
-
-app.put("/coin-config", requireAdmin, async (req, res) => {
-  try {
-    const normalized = normalizeCoinConfig({ ...(req.body || {}), updatedAt: new Date() });
-    const doc = await CoinConfig.findOneAndUpdate(
-      { singleton: 'main' },
-      { $set: normalized },
-      { new: true, upsert: true }
-    ).lean();
-    const clean = normalizeCoinConfig(doc);
-    coinConfigCache = { data: clean, expiresAt: Date.now() + 60 * 1000 };
-    res.json(clean);
-  } catch (err) {
-    console.error("coin-config PUT failed:", err);
-    res.status(500).json({ error: "Failed to save coin config" });
-  }
-});
-
-app.get("/admin/coins/analytics", requireAdmin, async (req, res) => {
-  try {
     const range = String(req.query.range || 'all').toLowerCase();
     const now = new Date();
     let sinceDate = null;
@@ -13579,7 +13563,10 @@ app.get("/shops/:shopId/reports/overview", requireShop, async (req, res) => {
     if (sourceFilter === 'POS') orderQuery.orderSource = 'POS';
     else if (sourceFilter === 'ONLINE') orderQuery.orderSource = { $ne: 'POS' };
 
-    const [orders, purchases, registers, shopDoc] = await Promise.all([
+    const lookback45Start = new Date(Math.min(start.getTime(), Date.now() - 45 * 24 * 60 * 60 * 1000));
+    const needExtraDeadStockScan = lookback45Start < start;
+
+    const [orders, purchases, registers, shopDoc, archivedMonths, priorSales45] = await Promise.all([
       Order.find(orderQuery)
         .populate('userId', 'name phone')
         .sort({ createdAt: -1 })
@@ -13593,9 +13580,21 @@ app.get("/shops/:shopId/reports/overview", requireShop, async (req, res) => {
         dateKey: { $gte: fromKey, $lte: toKey },
       }).sort({ dateKey: -1 }).lean(),
       Shop.findById(req.shop._id)
-        .select('name gst gstBillingMode inventory.product inventory.sellingPrice inventory.purchasePrice inventory.stockCount inventory.inStock inventory.gstRate inventory.hsnCode localBarcodeCatalog')
+        .select('name gst gstBillingMode inventoryMode inventory.product inventory.sellingPrice inventory.purchasePrice inventory.stockCount inventory.inStock inventory.gstRate inventory.hsnCode localBarcodeCatalog')
         .populate('inventory.product', 'name brand category subCategory qnty mrp gstRate hsnCode')
         .lean(),
+      MonthlyShopStats.find({
+        shopId: req.shop._id,
+        monthKey: { $gte: fromKey.slice(0, 7), $lte: toKey.slice(0, 7) },
+      }).sort({ monthKey: 1 }).lean(),
+      needExtraDeadStockScan
+        ? Order.find({
+          shopId: req.shop._id,
+          createdAt: { $gte: lookback45Start, $lt: start },
+          status: { $not: /cancel|reject|void/i },
+          'posReturn.status': { $ne: 'void' },
+        }).select('items.productId').lean()
+        : Promise.resolve([]),
     ]);
 
     const shopGstMode = shopDoc?.gstBillingMode || 'NONE';
@@ -13870,25 +13869,35 @@ app.get("/shops/:shopId/reports/overview", requireShop, async (req, res) => {
       }
     }
 
-    // Dead Stock (items in inventory with stock/inStock that had 0 sales in period)
+    // Dead Stock (items with stock/inStock that had 0 sales across at least the last 45 days)
+    for (const po of (priorSales45 || [])) {
+      for (const it of (po.items || [])) {
+        if (it?.productId) soldProductIds.add(String(it.productId));
+      }
+    }
+    const isStockMode = (shopDoc?.inventoryMode || 'manual') === 'stock_count';
     const deadStock = [];
     for (const inv of (shopDoc?.inventory || [])) {
       if (!inv?.product?._id) continue;
       const pid = String(inv.product._id);
       const stock = Number(inv.stockCount) || 0;
+      if (isStockMode && stock <= 0) continue;
       if (!inv.inStock && stock <= 0) continue;
       if (soldProductIds.has(pid)) continue;
       const cost = Number(inv.purchasePrice) || 0;
       const sell = Number(inv.sellingPrice ?? inv.product.mrp ?? 0);
+      const effectiveQty = stock > 0 ? stock : 1;
       deadStock.push({
         productId: pid,
         name: inv.product.name || '',
         category: inv.product.category || '',
         qnty: inv.product.qnty || '',
         stockCount: stock,
+        isManualQty: stock <= 0,
         purchasePrice: cost,
         sellingPrice: sell,
-        lockedValue: round2((cost > 0 ? cost : sell) * (stock > 0 ? stock : 1)),
+        isSellEstimate: cost <= 0,
+        lockedValue: round2((cost > 0 ? cost : sell) * effectiveQty),
       });
     }
     deadStock.sort((a, b) => b.lockedValue - a.lockedValue);
@@ -13898,8 +13907,9 @@ app.get("/shops/:shopId/reports/overview", requireShop, async (req, res) => {
     const taxRateSummary = Array.from(slabMap.values()).sort((a, b) => a.rate - b.rate);
 
     res.json({
-      range: { from: fromKey, to: toKey, source: sourceFilter },
+      range: { from: fromKey, to: toKey, source: sourceFilter, deadStockSince: getIstDateKey(lookback45Start) },
       shopGst: { mode: shopGstMode, gstin: shopGstin, name: shopDoc?.name || '' },
+      archivedMonths: archivedMonths || [],
       summary: {
         totalSales,
         posSales,
@@ -13924,6 +13934,357 @@ app.get("/shops/:shopId/reports/overview", requireShop, async (req, res) => {
       deadStock: deadStock.slice(0, 100),
       purchaseRows: purchaseRows.slice(0, 200),
       expenseRows: expenseRows.slice(0, 200),
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ==========================================
+// 💾 ARCHIVE-TO-PC & MONGODB STORAGE GUARD ROUTES (Phase 4C)
+// ==========================================
+function computeArchiveCutoff(olderThanMonths = 6) {
+  const months = Math.max(3, Math.min(60, Math.round(Number(olderThanMonths) || 6)));
+  const istNow = getIstDateObj(new Date());
+  const y = istNow.getUTCFullYear();
+  const m = istNow.getUTCMonth(); // 0..11
+  const targetMonthIdx = y * 12 + m - months + 1;
+  const cutYear = Math.floor(targetMonthIdx / 12);
+  const cutMonth = ((targetMonthIdx % 12) + 12) % 12;
+  const cutoffDateKey = `${cutYear}-${String(cutMonth + 1).padStart(2, '0')}-01`;
+  const cutoffDate = new Date(`${cutoffDateKey}T00:00:00.000+05:30`);
+  return { months, cutoffDateKey, cutoffDate };
+}
+
+function buildShopArchiveEligibilityQueries(shopId, olderThanMonths = 6) {
+  const { months, cutoffDateKey, cutoffDate } = computeArchiveCutoff(olderThanMonths);
+  const orderQuery = {
+    shopId,
+    createdAt: { $lt: cutoffDate },
+    status: { $nin: ['Pending', 'Accepted', 'Packing', 'Ready', 'Out for Delivery'] },
+    $nor: [{ paymentMethod: 'KHATA', paymentStatus: { $ne: 'Paid' } }],
+  };
+  const purchaseQuery = {
+    shopId,
+    invoiceDate: { $lt: cutoffDate },
+    $or: [{ paymentMode: { $ne: 'CREDIT' } }, { balanceAdded: { $lte: 0 } }],
+  };
+  const registerQuery = {
+    shopId,
+    dateKey: { $lt: cutoffDateKey },
+  };
+  return { months, cutoffDateKey, cutoffDate, orderQuery, purchaseQuery, registerQuery };
+}
+
+app.get("/shops/:shopId/archive/preview", requireShop, async (req, res) => {
+  try {
+    if (req.shop._id.toString() !== req.params.shopId) {
+      return res.status(403).json({ error: "Not your shop" });
+    }
+    const { months, cutoffDateKey, orderQuery, purchaseQuery, registerQuery } =
+      buildShopArchiveEligibilityQueries(req.shop._id, req.query?.olderThanMonths);
+
+    const [ordersCount, purchasesCount, registersCount, archivedMonths] = await Promise.all([
+      Order.countDocuments(orderQuery),
+      PurchaseInvoice.countDocuments(purchaseQuery),
+      CashRegisterSession.countDocuments(registerQuery),
+      MonthlyShopStats.find({ shopId: req.shop._id }).sort({ monthKey: -1 }).lean(),
+    ]);
+
+    const estimatedSavedKb = Math.round(ordersCount * 1.4 + purchasesCount * 1.2 + registersCount * 0.8);
+    res.json({
+      months,
+      cutoffDateKey,
+      ordersCount,
+      purchasesCount,
+      registersCount,
+      totalRecords: ordersCount + purchasesCount + registersCount,
+      estimatedSavedKb,
+      archivedMonths,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get("/shops/:shopId/archive/export", requireShop, async (req, res) => {
+  try {
+    if (req.shop._id.toString() !== req.params.shopId) {
+      return res.status(403).json({ error: "Not your shop" });
+    }
+    const { months, cutoffDateKey, orderQuery, purchaseQuery, registerQuery } =
+      buildShopArchiveEligibilityQueries(req.shop._id, req.query?.olderThanMonths);
+
+    const [orders, purchases, registers] = await Promise.all([
+      Order.find(orderQuery).sort({ createdAt: 1 }).limit(8000).lean(),
+      PurchaseInvoice.find(purchaseQuery).sort({ invoiceDate: 1 }).limit(2500).lean(),
+      CashRegisterSession.find(registerQuery).sort({ dateKey: 1 }).limit(1500).lean(),
+    ]);
+
+    res.json({
+      exportedAt: new Date().toISOString(),
+      shopId: String(req.shop._id),
+      shopName: req.shop.name || 'Store',
+      months,
+      cutoffDateKey,
+      counts: {
+        orders: orders.length,
+        purchases: purchases.length,
+        registers: registers.length,
+      },
+      orders,
+      purchases,
+      registers,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post("/shops/:shopId/archive/prune", requireShop, async (req, res) => {
+  try {
+    if (req.shop._id.toString() !== req.params.shopId) {
+      return res.status(403).json({ error: "Not your shop" });
+    }
+    if (req.body?.confirmExported !== true) {
+      return res.status(400).json({ error: "Download and confirm your PC Archive backup before freeing database space." });
+    }
+    const { months, cutoffDateKey, orderQuery, purchaseQuery, registerQuery } =
+      buildShopArchiveEligibilityQueries(req.shop._id, req.body?.olderThanMonths);
+
+    const [orders, purchases, registers] = await Promise.all([
+      Order.find(orderQuery).sort({ createdAt: 1 }).limit(8000).lean(),
+      PurchaseInvoice.find(purchaseQuery).sort({ invoiceDate: 1 }).limit(2500).lean(),
+      CashRegisterSession.find(registerQuery).sort({ dateKey: 1 }).limit(1500).lean(),
+    ]);
+
+    if (orders.length === 0 && purchases.length === 0 && registers.length === 0) {
+      return res.json({
+        success: true,
+        deletedOrders: 0,
+        deletedPurchases: 0,
+        deletedRegisters: 0,
+        rolledUpMonths: [],
+      });
+    }
+
+    // Group stats by monthKey (YYYY-MM) BEFORE deleting any documents
+    const monthBuckets = new Map();
+    const getBucket = (mk) => {
+      if (!monthBuckets.has(mk)) {
+        monthBuckets.set(mk, {
+          posSales: 0, onlineSales: 0, totalSales: 0,
+          billCount: 0, posCount: 0, onlineCount: 0,
+          taxableTotal: 0, cgstTotal: 0, sgstTotal: 0, gstTotal: 0,
+          estimatedProfit: 0, totalPurchases: 0, totalExpenses: 0,
+          archivedOrdersCount: 0, archivedPurchasesCount: 0, archivedRegistersCount: 0,
+        });
+      }
+      return monthBuckets.get(mk);
+    };
+
+    const orderIds = [];
+    for (const o of orders) {
+      orderIds.push(o._id);
+      const mk = getIstDateKey(o.createdAt).slice(0, 7);
+      const b = getBucket(mk);
+      b.archivedOrdersCount += 1;
+
+      const isVoided = /cancel|reject|void/i.test(o.status || '') || o.posReturn?.status === 'void';
+      if (!isVoided) {
+        const net = Math.max(0, round2((Number(o.totalAmount) || 0) - (Number(o.posReturn?.returnedAmount) || 0)));
+        const isPos = o.orderSource === 'POS';
+        b.totalSales = round2(b.totalSales + net);
+        b.billCount += 1;
+        if (isPos) {
+          b.posSales = round2(b.posSales + net);
+          b.posCount += 1;
+        } else {
+          b.onlineSales = round2(b.onlineSales + net);
+          b.onlineCount += 1;
+        }
+        if (o.gstSummary?.enabled && o.gstSummary.mode === 'REGULAR') {
+          b.taxableTotal = round2(b.taxableTotal + (Number(o.gstSummary.taxableAmount) || 0));
+          b.cgstTotal = round2(b.cgstTotal + (Number(o.gstSummary.cgstAmount) || 0));
+          b.sgstTotal = round2(b.sgstTotal + (Number(o.gstSummary.sgstAmount) || 0));
+          b.gstTotal = round2(b.gstTotal + (Number(o.gstSummary.totalGstAmount) || 0));
+        } else {
+          b.taxableTotal = round2(b.taxableTotal + net);
+        }
+        if (Number(o.totalCost) > 0) {
+          b.estimatedProfit = round2(b.estimatedProfit + ((Number(o.costedRevenue) || 0) - Number(o.totalCost)));
+        }
+      }
+    }
+
+    const purchaseIds = [];
+    for (const p of purchases) {
+      purchaseIds.push(p._id);
+      const mk = getIstDateKey(p.invoiceDate || p.createdAt).slice(0, 7);
+      const b = getBucket(mk);
+      b.archivedPurchasesCount += 1;
+      b.totalPurchases = round2(b.totalPurchases + (Number(p.totalAmount) || 0));
+    }
+
+    const registerIds = [];
+    for (const r of registers) {
+      registerIds.push(r._id);
+      const mk = String(r.dateKey || '').slice(0, 7) || getIstDateKey().slice(0, 7);
+      const b = getBucket(mk);
+      b.archivedRegistersCount += 1;
+      for (const ex of (r.expenses || [])) {
+        b.totalExpenses = round2(b.totalExpenses + (Number(ex.amount) || 0));
+      }
+    }
+
+    // Persist MonthlyShopStats rollups first
+    const rolledUpMonths = [];
+    for (const [monthKey, incFields] of monthBuckets.entries()) {
+      await MonthlyShopStats.updateOne(
+        { shopId: req.shop._id, monthKey },
+        { $inc: incFields, $set: { lastArchivedAt: new Date() } },
+        { upsert: true }
+      );
+      rolledUpMonths.push(monthKey);
+    }
+
+    // Safely delete only the rolled-up settled records
+    const [delOrd, delPur, delReg] = await Promise.all([
+      orderIds.length > 0 ? Order.deleteMany({ _id: { $in: orderIds } }) : { deletedCount: 0 },
+      purchaseIds.length > 0 ? PurchaseInvoice.deleteMany({ _id: { $in: purchaseIds } }) : { deletedCount: 0 },
+      registerIds.length > 0 ? CashRegisterSession.deleteMany({ _id: { $in: registerIds } }) : { deletedCount: 0 },
+    ]);
+
+    res.json({
+      success: true,
+      cutoffDateKey,
+      months,
+      deletedOrders: delOrd.deletedCount || 0,
+      deletedPurchases: delPur.deletedCount || 0,
+      deletedRegisters: delReg.deletedCount || 0,
+      rolledUpMonths: rolledUpMonths.sort(),
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ==========================================
+// 🛡️ ADMIN MONGODB STORAGE HEALTH & CLEANUP (Phase 4C)
+// ==========================================
+app.get("/admin/storage-health", requireAdmin, async (req, res) => {
+  try {
+    const db = mongoose.connection.db;
+    const dbStats = await db.stats().catch(() => ({}));
+
+    const collectionTargets = [
+      { key: 'orders', label: 'Orders & POS Bills', model: Order },
+      { key: 'khatatransactions', label: 'Khata Transactions', model: KhataTransaction },
+      { key: 'purchaseinvoices', label: 'Purchase Invoices', model: PurchaseInvoice },
+      { key: 'cashregistersessions', label: 'Cash Register Sessions', model: CashRegisterSession },
+      { key: 'shops', label: 'Shops & Inventory', model: Shop },
+      { key: 'users', label: 'Customers / Users', model: User },
+      { key: 'masterproducts', label: 'Master Catalog', model: MasterProduct },
+      { key: 'ordermessages', label: 'Order Chat Messages', model: OrderMessage },
+      { key: 'notifications', label: 'Push / Bell Notifications', model: Notification },
+      { key: 'monthlyshopstats', label: 'Archived Monthly Summaries', model: MonthlyShopStats },
+    ];
+
+    const collections = await Promise.all(collectionTargets.map(async (c) => {
+      const count = await c.model.estimatedDocumentCount().catch(() => 0);
+      let dataSizeBytes = 0;
+      let storageSizeBytes = 0;
+      try {
+        const cs = await db.command({ collStats: c.model.collection.collectionName });
+        dataSizeBytes = Number(cs?.size || 0);
+        storageSizeBytes = Number(cs?.storageSize || 0);
+      } catch {
+        dataSizeBytes = count * 1200;
+      }
+      return {
+        key: c.key,
+        label: c.label,
+        count,
+        dataSizeMb: Number((dataSizeBytes / (1024 * 1024)).toFixed(2)),
+        storageSizeMb: Number((storageSizeBytes / (1024 * 1024)).toFixed(2)),
+      };
+    }));
+
+    const topShopsAgg = await Order.aggregate([
+      {
+        $group: {
+          _id: '$shopId',
+          totalOrders: { $sum: 1 },
+          posCount: { $sum: { $cond: [{ $eq: ['$orderSource', 'POS'] }, 1, 0] } },
+          onlineCount: { $sum: { $cond: [{ $ne: ['$orderSource', 'POS'] }, 1, 0] } },
+          oldestAt: { $min: '$createdAt' },
+          newestAt: { $max: '$createdAt' },
+        },
+      },
+      { $sort: { totalOrders: -1 } },
+      { $limit: 15 },
+    ]);
+
+    const shopIds = topShopsAgg.map(x => x._id).filter(Boolean);
+    const shopNames = await Shop.find({ _id: { $in: shopIds } }).select('name phone pincode').lean();
+    const shopMap = new Map(shopNames.map(s => [String(s._id), s]));
+
+    const heavyShops = topShopsAgg.map(row => {
+      const s = shopMap.get(String(row._id)) || {};
+      return {
+        shopId: String(row._id || ''),
+        shopName: s.name || 'Deleted / Unknown Shop',
+        phone: s.phone || '',
+        pincode: s.pincode || '',
+        totalOrders: row.totalOrders,
+        posCount: row.posCount,
+        onlineCount: row.onlineCount,
+        oldestAt: row.oldestAt,
+        newestAt: row.newestAt,
+      };
+    });
+
+    const msgCutoff = new Date(Date.now() - 90 * 24 * 60 * 60 * 1000);
+    const notifCutoff = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
+    const [staleMessagesCount, staleNotificationsCount] = await Promise.all([
+      OrderMessage.countDocuments({ createdAt: { $lt: msgCutoff } }),
+      Notification.countDocuments({ createdAt: { $lt: notifCutoff } }),
+    ]);
+
+    res.json({
+      db: {
+        dataSizeMb: Number(((dbStats?.dataSize || 0) / (1024 * 1024)).toFixed(2)),
+        storageSizeMb: Number(((dbStats?.storageSize || 0) / (1024 * 1024)).toFixed(2)),
+        indexSizeMb: Number(((dbStats?.indexSize || 0) / (1024 * 1024)).toFixed(2)),
+        totalObjects: Number(dbStats?.objects || 0),
+        freeTierLimitMb: 512,
+      },
+      collections,
+      heavyShops,
+      cleanupAvailable: {
+        staleMessages90d: staleMessagesCount,
+        staleNotifications30d: staleNotificationsCount,
+      },
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post("/admin/storage-cleanup", requireAdmin, async (req, res) => {
+  try {
+    const msgCutoff = new Date(Date.now() - 90 * 24 * 60 * 60 * 1000);
+    const notifCutoff = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
+
+    const [delMsg, delNotif] = await Promise.all([
+      OrderMessage.deleteMany({ createdAt: { $lt: msgCutoff } }),
+      Notification.deleteMany({ createdAt: { $lt: notifCutoff } }),
+    ]);
+
+    res.json({
+      success: true,
+      deletedMessages: delMsg.deletedCount || 0,
+      deletedNotifications: delNotif.deletedCount || 0,
     });
   } catch (err) {
     res.status(500).json({ error: err.message });
